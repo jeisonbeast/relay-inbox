@@ -9,10 +9,10 @@ Only the latest release gets fixes. The app updates itself, so staying current t
 ## How Relay Inbox protects you
 
 - **No server of ours.** The app talks to Proton Mail Bridge on your computer, or straight to your mail provider. There is no account with us, no telemetry and no analytics.
-- **Passwords** are kept in the operating system keychain (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in a file.
+- **Passwords** are kept in the operating system keychain (Windows Credential Manager, macOS Keychain, Secret Service on Linux), never in a file. So is the built-in VPN's WireGuard config, which holds a private key.
 - **Encryption in transit.** Every mail connection uses TLS with normal certificate checks. The single exception is Proton Mail Bridge on `127.0.0.1`, which uses a self-signed certificate on your own machine.
 - **Mail content** is sanitised before it is shown, then drawn in a sandboxed frame under two separate content policies, each of which blocks scripts on its own.
-- **Remote content** is off until you ask for it, and can be fetched through your own proxy.
+- **Remote content** is off until you ask for it, and can be fetched through the built-in VPN or your own proxy. With the VPN set to connect at start, nothing is fetched outside it while it is down.
 - **Attachments** that can run programs can be saved but are never opened by the app.
 - **Updates** are downloaded from this repository's releases and only installed if their signature matches the key built into the app.
 - **The private link window** has no access to your mail, settings or anything else inside the app.

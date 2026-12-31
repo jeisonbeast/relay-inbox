@@ -1213,3 +1213,18 @@ body.is-dragging-mail .mail-frame { pointer-events: none; }
 .mark-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .mark-options button { height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12.5px; font-weight: 550; }
 .mark-options button.is-on { border-color: var(--accent); color: var(--text); box-shadow: 0 0 0 1px var(--accent); }
+
+/* ---------- built-in VPN ---------- */
+.vpn-box { display: grid; gap: 12px; padding: 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); }
+.vpn-state { display: flex; align-items: center; gap: 12px; color: var(--muted); }
+.vpn-state > div { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.vpn-state strong { color: var(--text); font-size: 13.5px; }
+.vpn-state small { font-size: 12.5px; line-height: 1.45; }
+.vpn-state.is-on > svg { color: var(--good); }
+.vpn-form p, .docker-note { font-size: 12.5px; line-height: 1.55; color: var(--muted); }
+.vpn-box .setting { padding: 0; border: 0; }
+.vpn-box .wg-text { width: 100%; margin-top: 8px; }
+.docker-run { margin: 8px 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); }
+.docker-run .row-actions { margin-top: 8px; }
+.docker-note { margin: 6px 0 0; }
+.avatar.is-icon { object-fit: contain; background: #fff; border: 1px solid var(--line); padding: 2px; box-sizing: border-box; }

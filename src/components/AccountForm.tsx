@@ -1,8 +1,8 @@
 import { useRef, useState } from "react";
 import { ChevronRight, CircleCheck, Eye, EyeOff } from "lucide-react";
-import { api, errorText } from "../api";
+import { api, errorText, isTauri } from "../api";
 import logo from "../assets/logo.svg";
-import { useMail } from "../store";
+import { activeProxy, useMail } from "../store";
 import { PROVIDERS, provider as providerOf } from "../lib/providers";
 import { AccountMark, pictureFromFile } from "./AccountMark";
 import type { ProviderId } from "../lib/providers";
@@ -11,6 +11,15 @@ import type { Account, AccountInput } from "../types";
 const BLANK: Account = {
   id: "", name: "", displayName: "", username: "", host: "127.0.0.1", imapPort: 1143, smtpPort: 1025,
   security: "starttls", addresses: [], signature: "", signatures: {}, provider: "proton", smtpHost: "", smtpSecurity: "", avatar: "",
+};
+
+/** Where each provider's own icon is downloaded from when the person asks for it. */
+const SITE_OF: Partial<Record<ProviderId, string>> = {
+  proton: "mail.proton.me",
+  gmail: "mail.google.com",
+  icloud: "www.icloud.com",
+  yahoo: "mail.yahoo.com",
+  fastmail: "app.fastmail.com",
 };
 
 interface Props {
@@ -39,6 +48,22 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
   /** Which signature is being edited: "" for the default, otherwise an address. */
   const [sigFor, setSigFor] = useState("");
   const picker = useRef<HTMLInputElement>(null);
+  const [fetching, setFetching] = useState(false);
+  /** The website whose own icon stands for this account. */
+  const siteHost = () => SITE_OF[providerOf(form.provider).id] ?? (email.split("@")[1] ?? "").trim().toLowerCase();
+  const fromSite = async () => {
+    const host = siteHost();
+    if (!host) return setError("Enter the email address first.");
+    setFetching(true);
+    setError("");
+    try {
+      set("avatar", await api.siteIcon(host, activeProxy() || null));
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setFetching(false);
+    }
+  };
 
   const set = <K extends keyof Account>(key: K, value: Account[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -155,6 +180,11 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
           <div className="mark-options" role="radiogroup" aria-label="How this account is shown">
             <button type="button" role="radio" aria-checked={!form.avatar} className={!form.avatar ? "is-on" : ""} onClick={() => set("avatar", "")}>Initial</button>
             <button type="button" role="radio" aria-checked={form.avatar === "badge"} className={form.avatar === "badge" ? "is-on" : ""} onClick={() => set("avatar", "badge")}>{who.name} badge</button>
+            {isTauri && (
+              <button type="button" disabled={fetching} onClick={() => void fromSite()} title={`Downloads the icon that ${siteHost()} shows for itself`}>
+                {fetching ? "Getting it..." : `Icon from ${custom ? "its website" : `${who.name}'s website`}`}
+              </button>
+            )}
             <button type="button" role="radio" aria-checked={!!form.avatar?.startsWith("data:")} className={form.avatar?.startsWith("data:") ? "is-on" : ""} onClick={() => picker.current?.click()}>Your own picture...</button>
             <input
               ref={picker}

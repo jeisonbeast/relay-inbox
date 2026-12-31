@@ -4,7 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Account, AccountInput, BookContact, Contact, FileInfo, Folder, LinkReport, MessageDetail, MessageRef,
-  MessageSummary, Outgoing, PrivacyTotals, ScheduledMessage, SyncResult,
+  MessageSummary, Outgoing, PrivacyTotals, ScheduledMessage, SyncResult, VpnStatus,
 } from "./types";
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
@@ -40,6 +40,15 @@ export const api = {
     call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy }),
   /** Resolves with the IP address the outside world sees through the proxy. */
   proxyTest: (proxy: string) => call<string>("proxy_test", { proxy }),
+  vpnStatus: () => call<VpnStatus>("vpn_status"),
+  /** With a config: check it, connect, then save it. Without: connect with the saved one. */
+  vpnConnect: (config: string | null = null) => call<VpnStatus>("vpn_connect", { config }),
+  vpnDisconnect: (forget = false) => call<VpnStatus>("vpn_disconnect", { forget }),
+  dockerStatus: () => call<"missing" | "stopped" | "ready">("docker_status"),
+  vpnTerminal: (env: [string, string][]) => call<void>("vpn_terminal", { env }),
+  senderIcons: (domains: string[], proxy: string | null) => call<Record<string, string>>("sender_icons", { domains, proxy }),
+  siteIcon: (host: string, proxy: string | null) => call<string>("site_icon", { host, proxy }),
+  clearSenderIcons: () => call<void>("sender_icons_clear"),
   headers: (account: string, folder: string, uid: number) => call<string>("message_headers", { account, folder, uid }),
   saveAttachment: (account: string, folder: string, uid: number, index: number, path: string) =>
     call<void>("attachment_save", { account, folder, uid, index, path }),

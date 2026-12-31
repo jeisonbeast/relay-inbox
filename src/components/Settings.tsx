@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import { FileStack, Info, Palette, ShieldCheck, Trash2, Users, Workflow, X, ChevronRight } from "lucide-react";
 import { api, errorText, isTauri } from "../api";
 import logo from "../assets/logo.svg";
-import { useMail } from "../store";
+import { activeProxy, useMail } from "../store";
 import type { Account, PrivacyTotals, Settings as SettingsType } from "../types";
 import { fileSize } from "../lib/format";
 import { AccountForm } from "./AccountForm";
 import { AccountMark } from "./AccountMark";
+import { BuiltInVpn, DockerRunner } from "./Vpn";
+import { forgetIcons } from "../lib/icons";
 import { Automation } from "./Automation";
 import { Modal, Toggle } from "./ui";
 import { useUpdater } from "./Updater";
@@ -211,6 +213,7 @@ function Privacy() {
   const [stats, setStats] = useState<{ allTime: PrivacyTotals; last30: PrivacyTotals } | null>(null);
   const [range, setRange] = useState<"last30" | "allTime">("last30");
   const [proxyText, setProxyText] = useState(settings.imageProxy);
+  const proxyOn = useMail((st) => activeProxy(st));
   const [proxyNote, setProxyNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [testing, setTesting] = useState(false);
   const [vpnOpen, setVpnOpen] = useState(false);
@@ -247,6 +250,13 @@ function Privacy() {
         ...tail,
       ]
   ).join(" ");
+  const vpnEnv: [string, string][] = vpnKind === "wireguard"
+    ? [
+        ["VPN_SERVICE_PROVIDER", "custom"], ["VPN_TYPE", "wireguard"], ["WIREGUARD_PRIVATE_KEY", wg.privateKey], ["WIREGUARD_ADDRESSES", wg.addresses],
+        ["WIREGUARD_PUBLIC_KEY", wg.publicKey], ["WIREGUARD_ENDPOINT_IP", wg.host], ["WIREGUARD_ENDPOINT_PORT", wg.port],
+        ...(wg.presharedKey ? [["WIREGUARD_PRESHARED_KEY", wg.presharedKey] as [string, string]] : []),
+      ]
+    : [["VPN_SERVICE_PROVIDER", "protonvpn"], ["OPENVPN_USER", vpnUser.trim()], ["OPENVPN_PASSWORD", vpnPass.trim()], ["SERVER_COUNTRIES", vpnCountry.trim() || "Netherlands"]];
   const shownCommand = secret ? vpnCommand.replace(quoted(secret, ""), "'••••••••'") : vpnCommand;
   const useVpnProxy = () => {
     setProxyText("http://127.0.0.1:8888");
@@ -301,8 +311,16 @@ function Privacy() {
         <Toggle label="Confirm links" checked={settings.confirmLinks} onChange={(confirmLinks) => update({ confirmLinks })} />
       </Item>
 
-      <h3>Image proxy</h3>
-      <p className="muted">Fetch remote pictures through a proxy, so senders see the proxy's address instead of yours. Works with HTTP and SOCKS5 proxies.</p>
+      <h3>VPN</h3>
+      <BuiltInVpn />
+
+      <h3>Sender pictures</h3>
+      <Item title="Show website icons for senders" text="Uses the icon of the sender's website as their picture: a shop's logo instead of initials. Off by default, because fetching an icon tells that website someone looked. It goes through the VPN or proxy when one is on, each site is asked at most once a month, and personal mailboxes such as Gmail are never looked up.">
+        <Toggle label="Show website icons for senders" checked={settings.senderIcons} onChange={(senderIcons) => { update({ senderIcons }); if (!senderIcons) void forgetIcons(); }} />
+      </Item>
+
+      <h3>Proxy</h3>
+      <p className="muted">Instead of the built-in VPN, pictures and private link windows can go through a proxy of your own. Works with HTTP and SOCKS5 proxies. While the built-in VPN is connected, it is used and this is ignored.</p>
       <div className="proxy-row">
         <input
           className="field"
@@ -317,11 +335,11 @@ function Privacy() {
       </div>
       {proxyNote && <p className={proxyNote.ok ? "form-ok" : "form-error"}>{proxyNote.text}</p>}
       <button type="button" className={`disclosure${vpnOpen ? " is-open" : ""}`} onClick={() => setVpnOpen((v) => !v)}>
-        <ChevronRight size={14} />Use a VPN for this (Proton VPN, WireGuard)
+        <ChevronRight size={14} />Use a Proton VPN OpenVPN login instead (needs Docker)
       </button>
       {vpnOpen && (
         <div className="vpn-help">
-          <p>A mail app cannot open a VPN tunnel by itself: that needs administrator rights and a network driver. A small Docker container can, and it offers the tunnel to Relay Inbox as a proxy. Only pictures in mail and links you open through the proxy use it; the rest of your computer is untouched.</p>
+          <p>The built-in VPN above takes a WireGuard config and is the easier route. If you only have an OpenVPN username and password, a small Docker container can hold that connection and offer it to Relay Inbox as a proxy. Only pictures in mail and links you open through the proxy use it.</p>
           <Segmented value={vpnKind} onChange={setVpnKind} options={[{ id: "openvpn", label: "Proton VPN login (OpenVPN)" }, { id: "wireguard", label: "WireGuard config" }]} />
           <ol>
             {vpnKind === "openvpn" ? (
@@ -348,7 +366,9 @@ function Privacy() {
               </>
             )}
             <li>
-              Run it once in a terminal. Docker starts it again by itself after a restart.
+              Start it. Relay Inbox can open a terminal and run it for you, asking before it installs anything. Docker starts the container again by itself after a restart.
+              {isTauri && <DockerRunner env={vpnEnv} ready={vpnKind === "wireguard" ? !!wgText.trim() && !wg.problem : !!vpnUser.trim() && !!vpnPass.trim()} />}
+              <p className="docker-note">Or run this yourself:</p>
               <pre>{shownCommand}</pre>
               <button type="button" className="btn" disabled={vpnKind === "wireguard" && (!wgText.trim() || !!wg.problem)} onClick={() => void navigator.clipboard.writeText(vpnCommand).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800); })}>{copied ? "Copied" : "Copy command"}</button>
               <button type="button" className="btn" onClick={useVpnProxy}>Use this proxy</button>
@@ -357,11 +377,11 @@ function Privacy() {
           </ol>
         </div>
       )}
-      <Item title="Open links through the proxy" text="Links open in a private window inside Relay Inbox that goes through the proxy and keeps no cookies or history, instead of in your browser. The link check offers both either way.">
-        <Toggle label="Open links through the proxy" checked={settings.linksThroughProxy && !!settings.imageProxy} onChange={(linksThroughProxy) => update({ linksThroughProxy })} />
+      <Item title="Open links through the VPN or proxy" text="Links open in a private window inside Relay Inbox that goes through the VPN or proxy and keeps no cookies or history, instead of in your browser. The link check offers both either way.">
+        <Toggle label="Open links through the proxy" checked={settings.linksThroughProxy && !!proxyOn} onChange={(linksThroughProxy) => update({ linksThroughProxy })} />
       </Item>
-      <Item title="Show images automatically when the proxy is on" text="Senders can still tell that a picture was fetched, just not from where.">
-        <Toggle label="Show images automatically through the proxy" checked={settings.proxyAutoLoad && !!settings.imageProxy} onChange={(proxyAutoLoad) => update({ proxyAutoLoad })} />
+      <Item title="Show images automatically when the VPN or proxy is on" text="Senders can still tell that a picture was fetched, just not from where.">
+        <Toggle label="Show images automatically through the proxy" checked={settings.proxyAutoLoad && !!proxyOn} onChange={(proxyAutoLoad) => update({ proxyAutoLoad })} />
       </Item>
 
       <h3>Senders allowed to load images</h3>

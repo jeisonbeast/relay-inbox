@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Copy, ExternalLink, Link2, Radar, ShieldCheck, ShieldEllipsis, TriangleAlert } from "lucide-react";
 import { api, errorText } from "../api";
-import { useMail } from "../store";
+import { activeProxy, useMail } from "../store";
 import { linksUseProxy, openLink } from "../lib/links";
 import { isTauri } from "../api";
 import { Modal } from "./ui";
@@ -18,7 +18,7 @@ export function LinkDialog() {
 
   const close = () => setReport(null);
 
-  const proxy = useMail.getState().settings.imageProxy.trim();
+  const proxy = activeProxy();
   const canProxy = isTauri && !!proxy && /^https?:/i.test(report.cleaned);
   const proxyFirst = canProxy && linksUseProxy();
   const changed = report.original !== report.cleaned;

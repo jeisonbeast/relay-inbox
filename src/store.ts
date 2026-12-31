@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, errorText } from "./api";
 import { defaultSettings, mergeSettings } from "./types";
-import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, ScheduledMessage, Settings } from "./types";
+import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, ScheduledMessage, Settings, VpnStatus } from "./types";
 import { plural } from "./lib/format";
 import { whenLabel } from "./lib/when";
 import { ALL_INBOXES, conversations, folderByKind, groupByFolder, rowKey } from "./lib/threads";
@@ -109,6 +109,12 @@ interface State {
   deliverLater: (draft: Draft, outgoing: Outgoing, at: number) => Promise<void>;
   /** Hide messages until `until`, then bring them back to the inbox as unread. */
   snooze: (rows: Row[], until: number) => Promise<void>;
+  /** The built-in WireGuard tunnel. */
+  vpn: VpnStatus;
+  refreshVpn: () => Promise<void>;
+  /** Connect with a new config, or with the saved one when none is given. Throws with the reason. */
+  connectVpn: (config?: string) => Promise<void>;
+  disconnectVpn: (forget?: boolean) => Promise<void>;
   /** Messages waiting for their send time. */
   scheduled: ScheduledMessage[];
   refreshScheduled: () => Promise<void>;
@@ -262,6 +268,7 @@ export const useMail = create<State>((set, get) => {
     offline: null,
     pending: 0,
     scheduled: [],
+    vpn: { connected: false, port: 0, server: "", hasConfig: false },
     selected: [],
     openKey: null,
     thread: [],
@@ -290,6 +297,11 @@ export const useMail = create<State>((set, get) => {
         const s = get().settings;
         applyTheme(s.theme, s.density, s.accent);
       });
+      // The tunnel comes up first, so the first pictures already have it to go through.
+      await get().refreshVpn();
+      if (isMainWindow && get().settings.vpnAutoConnect && get().vpn.hasConfig && !get().vpn.connected) {
+        void get().connectVpn().catch((e) => get().toast(`The VPN did not connect: ${errorText(e)}`, "error"));
+      }
       await get().reloadAccounts();
       void get().refreshPending();
       set({ ready: true });
@@ -304,6 +316,7 @@ export const useMail = create<State>((set, get) => {
       }
       const { settings } = get();
       applyTheme(settings.theme, settings.density, settings.accent);
+      void get().refreshVpn();
       const accounts = await api.accounts();
       set({ accounts, accountId: accounts.some((a) => a.id === account) ? account : (accounts[0]?.id ?? null) });
       await get().refreshFolders(get().accountId ?? undefined);
@@ -797,6 +810,22 @@ export const useMail = create<State>((set, get) => {
       }
     },
 
+    async refreshVpn() {
+      try {
+        set({ vpn: await api.vpnStatus() });
+      } catch {
+        // Not worth surfacing.
+      }
+    },
+
+    async connectVpn(config) {
+      set({ vpn: await api.vpnConnect(config ?? null) });
+    },
+
+    async disconnectVpn(forget = false) {
+      set({ vpn: await api.vpnDisconnect(forget) });
+    },
+
     async refreshScheduled() {
       try {
         set({ scheduled: await api.scheduled() });
@@ -834,4 +863,16 @@ export function currentAccount(s: Pick<State, "accounts" | "accountId">): Accoun
 
 export function accountOf(s: Pick<State, "accounts">, id: string): Account | undefined {
   return s.accounts.find((a) => a.id === id);
+}
+
+/**
+ * Where pictures, site icons and private link windows go out through: the built-in VPN when
+ * it is up, otherwise the proxy typed into settings, otherwise nothing (a direct connection).
+ * If the VPN is meant to be on but is not connected, the answer is a dead address on purpose:
+ * loading fails instead of quietly going out without the VPN.
+ */
+export function activeProxy(s: Pick<State, "settings" | "vpn"> = useMail.getState()): string {
+  if (s.vpn.connected) return `socks5://127.0.0.1:${s.vpn.port}`;
+  if (s.settings.vpnAutoConnect && s.vpn.hasConfig) return "socks5://127.0.0.1:9";
+  return s.settings.imageProxy.trim();
 }

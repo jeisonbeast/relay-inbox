@@ -7,7 +7,7 @@ import {
   Printer, ReplyAll, ShieldCheck, Star, Tag, Trash2, UserPlus,
 } from "lucide-react";
 import { api, errorText, isTauri } from "../api";
-import { accountOf, useMail, visibleConversations } from "../store";
+import { accountOf, activeProxy, useMail, visibleConversations } from "../store";
 import type { AttachmentInfo, Contact, MessageDetail } from "../types";
 import { editDraft, forward, newMessage, reply } from "../lib/compose";
 import { base64ToBytes, displayName, fileSize, fullDate, inviteWhen, listDate, plural } from "../lib/format";
@@ -355,7 +355,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const trusted = s.settings.trustedSenders.includes(sender);
   const [images, setImages] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const proxy = s.settings.imageProxy.trim();
+  const proxy = activeProxy(s);
   const loadImages = images ?? (!s.settings.blockImages || trusted || (!!proxy && s.settings.proxyAutoLoad));
   const setFocusDetail = s.setDetail;
 

@@ -13,6 +13,16 @@ const work: Account = {
   imapPort: 1143, smtpPort: 1025, security: "starttls", addresses: ["alex@riverastudio.example"], signature: "", signatures: {}, provider: "proton",
 };
 const accounts = [account, work];
+const vpn = { connected: false, port: 0, server: "", hasConfig: false };
+/** Made-up marks for the demo's made-up companies, so the sender-icon setting has something to show. */
+const mark = (bg: string, fg: string, letter: string) =>
+  `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="${bg}"/><text x="32" y="43" font-family="Arial,sans-serif" font-size="32" font-weight="700" text-anchor="middle" fill="${fg}">${letter}</text></svg>`)}`;
+const DEMO_ICONS: Record<string, string> = {
+  "harborcu.example": mark("#0b4f6c", "#fff", "H"),
+  "fieldnotes.example": mark("#2f6f4e", "#fff", "F"),
+  "parcelway.example": mark("#f2a900", "#1c1b19", "P"),
+  "osdigest.example": mark("#1c1b19", "#7ee787", ">"),
+};
 const scheduled: { id: number; account: string; at: number; subject: string; to: string[] }[] = [];
 let scheduledId = 0;
 
@@ -270,6 +280,20 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
     case "privacy_stats":
       return { allTime: { trackers: 1284, links: 3907, images: 5120, unsubscribes: 41, messages: 2210 }, last30: { trackers: 212, links: 640, images: 811, unsubscribes: 6, messages: 388 } };
     case "outbox_count": return 0;
+    case "vpn_status": return { ...vpn };
+    case "vpn_connect":
+      if (a.config && !/PrivateKey/i.test(a.config)) throw "This does not look like a complete WireGuard config: PrivateKey is missing.";
+      if (a.config) vpn.hasConfig = true;
+      Object.assign(vpn, { connected: true, port: 49152, server: "185.159.157.10:51820" });
+      return { ...vpn };
+    case "vpn_disconnect":
+      Object.assign(vpn, { connected: false, port: 0, server: "", hasConfig: a.forget ? false : vpn.hasConfig });
+      return { ...vpn };
+    case "docker_status": return "missing";
+    case "vpn_terminal": return null;
+    case "sender_icons": return Object.fromEntries((a.domains as string[]).filter((d) => DEMO_ICONS[d]).map((d) => [d, DEMO_ICONS[d]]));
+    case "site_icon": throw "Website icons need the desktop app.";
+    case "sender_icons_clear": return null;
     case "send_later":
       scheduled.push({ id: ++scheduledId, account: a.account, at: a.at, subject: a.outgoing.subject, to: a.outgoing.to });
       return null;

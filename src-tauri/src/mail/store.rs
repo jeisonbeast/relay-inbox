@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account TEXT NOT NULL, payload TEXT NOT NULL, created INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS favicons (
+    domain TEXT PRIMARY KEY, data TEXT NOT NULL, fetched INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS privacy_stats (
     day TEXT PRIMARY KEY,
     trackers INTEGER NOT NULL DEFAULT 0, links INTEGER NOT NULL DEFAULT 0, images INTEGER NOT NULL DEFAULT 0,
@@ -548,6 +551,30 @@ impl Store {
     /// Changes held back because the server could not be reached. Scheduled mail is not counted.
     pub fn outbox_count(&self) -> Result<u32> {
         Ok(self.conn.lock().query_row("SELECT COUNT(*) FROM outbox WHERE not_before = 0", [], |r| r.get(0))?)
+    }
+
+    // ---- site icons ----
+
+    /// What is remembered for a domain: Some("") means "asked, has no icon".
+    pub fn favicon(&self, domain: &str) -> Result<Option<String>> {
+        let now = chrono::Utc::now().timestamp();
+        let row: Option<(String, i64)> =
+            self.conn.lock().query_row("SELECT data, fetched FROM favicons WHERE domain = ?1", params![domain], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        // Icons are kept for a month; a miss is asked about again after a week.
+        Ok(row.filter(|(data, fetched)| now - fetched < if data.is_empty() { 7 } else { 30 } * 86_400).map(|(data, _)| data))
+    }
+
+    pub fn set_favicon(&self, domain: &str, data: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO favicons (domain, data, fetched) VALUES (?1, ?2, ?3) ON CONFLICT(domain) DO UPDATE SET data = excluded.data, fetched = excluded.fetched",
+            params![domain, data, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_favicons(&self) -> Result<()> {
+        self.conn.lock().execute("DELETE FROM favicons", [])?;
+        Ok(())
     }
 
     // ---- label folders on servers that do not use Bridge's Labels/ prefix ----

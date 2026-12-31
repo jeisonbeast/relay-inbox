@@ -1,3 +1,5 @@
+mod terminal;
+mod vpn;
 mod commands;
 mod error;
 mod mail;
@@ -122,6 +124,14 @@ pub fn run() {
             commands::unsubscribe_mailto,
             commands::privacy_stats,
             commands::proxy_test,
+            commands::docker_status,
+            commands::vpn_terminal,
+            commands::vpn_status,
+            commands::vpn_connect,
+            commands::vpn_disconnect,
+            commands::sender_icons,
+            commands::site_icon,
+            commands::sender_icons_clear,
             commands::send_later,
             commands::scheduled_list,
             commands::scheduled_cancel,

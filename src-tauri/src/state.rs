@@ -28,6 +28,8 @@ pub struct AppState {
     pub close_to_tray: std::sync::atomic::AtomicBool,
     /// Set by the tray's Quit so the close handler lets the app exit.
     pub quitting: std::sync::atomic::AtomicBool,
+    /// The built-in WireGuard tunnel, while it is up.
+    pub vpn: Mutex<Option<crate::vpn::Tunnel>>,
 }
 
 impl AppState {
@@ -38,6 +40,7 @@ impl AppState {
             watchers: Mutex::new(HashMap::new()),
             close_to_tray: std::sync::atomic::AtomicBool::new(false),
             quitting: std::sync::atomic::AtomicBool::new(false),
+            vpn: Mutex::new(None),
         }
     }
 

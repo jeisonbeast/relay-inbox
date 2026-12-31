@@ -3,6 +3,18 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.5.0 — 2026-12-31
+
+### New
+- **Built-in VPN (WireGuard)**: paste a WireGuard config under Settings > Privacy and press Save and connect. The tunnel runs inside Relay Inbox: no Docker, no terminal, no administrator rights, and the rest of the computer is not touched. Pictures in mail, sender icons and private link windows go through it. With "Connect when Relay Inbox starts" on, nothing is loaded outside the VPN while it is down.
+- **Sender pictures from website icons**: optionally show the icon of a sender's website instead of initials. Off by default; when on it goes through the VPN or proxy, asks each site at most once a month and never looks up personal mailboxes such as Gmail.
+- **Account icon from the provider's website**: when choosing how an account is shown, "Icon from ...'s website" downloads the icon that Proton, Gmail, iCloud, Yahoo or Fastmail show for themselves.
+- **Run the Docker VPN from a terminal**: for an OpenVPN login, a "Run in a terminal" button opens a terminal that starts the container and asks before installing anything. Relay Inbox now says up front when Docker is missing or not running.
+
+### Good to know
+- The built-in VPN does not support WireGuard configs with a preshared key yet.
+- The config is stored in the system keychain because it holds a private key.
+
 ## 0.4.0 — 2026-12-31
 
 ### New

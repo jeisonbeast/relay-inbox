@@ -24,6 +24,9 @@ Windows is the main target right now. macOS and Linux builds come out of the sam
 
 ![The blue accent colour](docs/screenshots/blue.png)
 
+| ![The built-in VPN, connected](docs/screenshots/vpn.png) A WireGuard VPN built into the app | ![Website icons as sender pictures](docs/screenshots/sender-icons.png) Website icons as sender pictures |
+| --- | --- |
+
 Screenshots show sample mail.
 
 ## What it does
@@ -54,7 +57,9 @@ Screenshots show sample mail.
 
 - Open-tracking pixels are stripped before a message is shown
 - Remote images stay hidden until you ask, with an allow list for senders you trust
-- Optional image proxy: pictures are fetched through your own HTTP or SOCKS5 proxy, so senders never see your IP address
+- Built-in WireGuard VPN for pictures, sender icons and links: paste a config and connect, with no Docker, driver or administrator rights
+- Or your own HTTP or SOCKS5 proxy, so senders never see your IP address
+- Optional sender pictures from website icons, fetched through the VPN or proxy
 - Tracking tags (`utm_*`, `fbclid`, `gclid` and friends) are removed from links, and known redirect wrappers (Google, Outlook Safe Links, Proofpoint and others) are skipped
 - Before a link opens you see where it really goes, next to what the sender wrote. For click-tracking links you can look up the real destination first
 - With a proxy set, links can open in a private window that goes through it instead of in your browser
@@ -170,7 +175,10 @@ The workflow needs one repository secret, `TAURI_SIGNING_PRIVATE_KEY`, holding t
 - Blocking a sender happens in Relay Inbox, not in your Proton account. Proton's own block list, filters and auto-reply are not reachable through Bridge.
 - Conversations are built from the mail Relay Inbox has downloaded: the folder you are in, Sent, your labels and the most recent part of All Mail. A very old message filed away long ago may be missing from a thread until that folder has been opened once.
 - Label chips appear once the label folders have been fetched, a few seconds after the first start.
-- The image proxy takes an HTTP or SOCKS5 address (Settings > Privacy). Relay Inbox does not contain a VPN client, because opening a tunnel needs administrator rights and a network driver. Settings > Privacy > "Use Proton VPN for this" builds a one-line Docker command ([Gluetun](https://github.com/qdm12/gluetun)) from your Proton VPN OpenVPN username and password, or from a pasted WireGuard configuration; it runs the tunnel and hands it to Relay Inbox as a proxy on `127.0.0.1:8888`. Or run the Proton VPN app on the computer, which covers everything. A local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`) both work as proxies.
+- The built-in VPN is a WireGuard tunnel that lives inside the app (Settings > Privacy). It carries only what Relay Inbox itself fetches for you: pictures in mail, sender icons and the private link window. Your mail connection and the rest of the computer are not routed through it; for that, run your VPN's own app. Configs with a preshared key are not supported yet.
+- If you only have an OpenVPN username and password, Settings > Privacy can start a small Docker container ([Gluetun](https://github.com/qdm12/gluetun)) from a terminal and use it as a proxy. That route needs Docker.
+- A plain HTTP or SOCKS5 proxy works too, for example a local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`).
+- Sender icons and the "icon from the provider's website" option download a site's own icon at your request. Relay Inbox does not ship anyone's logo.
 - On Linux the tray icon needs `libayatana-appindicator3`. Without it Relay Inbox runs as a normal window.
 
 ## Not there yet

@@ -236,6 +236,14 @@ export interface AutoReply {
   days: number;
 }
 
+export interface VpnStatus {
+  connected: boolean;
+  /** Local port of the tunnel's door, while it is up. */
+  port: number;
+  server: string;
+  hasConfig: boolean;
+}
+
 export interface ScheduledMessage {
   id: number;
   account: string;
@@ -273,6 +281,10 @@ export interface Settings {
   imageProxy: string;
   /** With a proxy set, show pictures without asking each time. */
   proxyAutoLoad: boolean;
+  /** Bring the built-in WireGuard tunnel up when the app starts. */
+  vpnAutoConnect: boolean;
+  /** Show the icon of a sender's website as their picture. */
+  senderIcons: boolean;
   /** With a proxy set, open links in a private window that goes through it. */
   linksThroughProxy: boolean;
   rules: Rule[];
@@ -302,6 +314,8 @@ export const defaultSettings: Settings = {
   blockedSenders: [],
   imageProxy: "",
   proxyAutoLoad: false,
+  vpnAutoConnect: false,
+  senderIcons: false,
   linksThroughProxy: false,
   rules: [],
   snoozed: [],

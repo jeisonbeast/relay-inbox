@@ -3,8 +3,14 @@ import type { ReactNode } from "react";
 import { X } from "lucide-react";
 import type { Contact } from "../types";
 import { avatarHue, initials } from "../lib/format";
+import { useSenderIcon } from "../lib/icons";
 
 export function Avatar({ contact, size = 36 }: { contact: Contact; size?: number }) {
+  const icon = useSenderIcon(contact.email);
+  const [broken, setBroken] = useState(false);
+  if (icon && !broken) {
+    return <img className="avatar is-icon" style={{ width: size, height: size }} src={icon} alt="" aria-hidden draggable={false} onError={() => setBroken(true)} />;
+  }
   return (
     <span
       className="avatar"

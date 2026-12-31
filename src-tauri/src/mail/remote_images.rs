@@ -55,7 +55,7 @@ pub fn client(proxy: &str) -> Result<reqwest::blocking::Client> {
 
 /// Addresses that only mean something on this machine or network. A proxy would resolve them
 /// against its own network, which is never what a sender's picture should reach.
-fn is_private_target(url: &str) -> bool {
+pub fn is_private_target(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else { return true };
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified(),

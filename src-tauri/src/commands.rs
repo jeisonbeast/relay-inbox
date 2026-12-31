@@ -1112,6 +1112,150 @@ pub async fn proxy_test(proxy: String) -> Result<String> {
     blocking(move || remote_images::exit_ip(&remote_images::client(&proxy)?)).await
 }
 
+// ---------- built-in VPN ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnStatus {
+    connected: bool,
+    /// The local SOCKS5 port the app's own traffic uses while the tunnel is up.
+    port: u16,
+    server: String,
+    has_config: bool,
+}
+
+fn vpn_state(s: &AppState) -> VpnStatus {
+    let has_config = s.password(crate::vpn::KEYCHAIN_ID).is_ok_and(|c| !c.trim().is_empty());
+    match s.vpn.lock().as_ref() {
+        Some(t) => VpnStatus { connected: true, port: t.port, server: t.server.clone(), has_config },
+        None => VpnStatus { connected: false, port: 0, server: String::new(), has_config },
+    }
+}
+
+#[tauri::command]
+pub async fn vpn_status(state: St<'_>) -> Result<VpnStatus> {
+    let s = state.inner().clone();
+    blocking(move || Ok(vpn_state(&s))).await
+}
+
+/// Bring the tunnel up. With a config it is checked, connected and only then saved to the
+/// keychain; without one the saved config is used.
+#[tauri::command]
+pub async fn vpn_connect(state: St<'_>, config: Option<String>) -> Result<VpnStatus> {
+    let s = state.inner().clone();
+    let given = config.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    let (text, parsed) = {
+        let s = s.clone();
+        let given = given.clone();
+        blocking(move || {
+            let text = match given {
+                Some(text) => text,
+                None => s.password(crate::vpn::KEYCHAIN_ID).map_err(|_| Error::msg("Paste a WireGuard config first."))?,
+            };
+            let parsed = crate::vpn::parse(&text)?;
+            Ok((text, parsed))
+        })
+        .await?
+    };
+    if let Some(old) = s.vpn.lock().take() {
+        old.stop();
+    }
+    let tunnel = crate::vpn::start(parsed).await?;
+    *s.vpn.lock() = Some(tunnel);
+    if given.is_some() {
+        let s = s.clone();
+        blocking(move || s.set_password(crate::vpn::KEYCHAIN_ID, &text)).await?;
+    }
+    let s2 = s.clone();
+    blocking(move || Ok(vpn_state(&s2))).await
+}
+
+#[tauri::command]
+pub async fn vpn_disconnect(state: St<'_>, forget: bool) -> Result<VpnStatus> {
+    let s = state.inner().clone();
+    if let Some(old) = s.vpn.lock().take() {
+        old.stop();
+    }
+    blocking(move || {
+        if forget {
+            s.forget_password(crate::vpn::KEYCHAIN_ID);
+        }
+        Ok(vpn_state(&s))
+    })
+    .await
+}
+
+/// Whether Docker is there to run the container-based VPN: "missing", "stopped" or "ready".
+#[tauri::command]
+pub async fn docker_status() -> Result<String> {
+    blocking(|| Ok(crate::terminal::docker_status().to_string())).await
+}
+
+/// Open a terminal that starts the VPN container with these settings, walking the person
+/// through anything that is missing.
+#[tauri::command]
+pub async fn vpn_terminal(env: Vec<(String, String)>) -> Result<()> {
+    blocking(move || crate::terminal::run_vpn_container(&env)).await
+}
+
+// ---------- site icons ----------
+
+/// Icons for sender domains: remembered ones at once, and up to a handful of new ones
+/// fetched (through the proxy when one is given). Domains without an icon are left out.
+#[tauri::command]
+pub async fn sender_icons(state: St<'_>, domains: Vec<String>, proxy: Option<String>) -> Result<std::collections::HashMap<String, String>> {
+    use crate::mail::favicon;
+    let s = state.inner().clone();
+    blocking(move || {
+        let mut out = std::collections::HashMap::new();
+        let mut missing = Vec::new();
+        for domain in domains.iter().map(|d| d.trim().to_lowercase()).filter(|d| favicon::usable(d) && !favicon::is_mailbox_provider(d)) {
+            match s.store.favicon(&domain)? {
+                Some(data) if !data.is_empty() => {
+                    out.insert(domain, data);
+                }
+                Some(_) => {}
+                None => missing.push(domain),
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        if !missing.is_empty() {
+            let client = favicon::client(proxy.as_deref())?;
+            for domain in missing.into_iter().take(12) {
+                let data = favicon::fetch(&client, &domain).unwrap_or_default();
+                s.store.set_favicon(&domain, &data)?;
+                if !data.is_empty() {
+                    out.insert(domain, data);
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// The icon a website shows for itself, for use as an account's picture.
+#[tauri::command]
+pub async fn site_icon(host: String, proxy: Option<String>) -> Result<String> {
+    use crate::mail::favicon;
+    blocking(move || {
+        let host = host.trim().to_lowercase();
+        if !favicon::usable(&host) {
+            return Err(Error::msg("That is not a website address."));
+        }
+        let client = favicon::client(proxy.as_deref())?;
+        favicon::fetch_from(&client, &format!("https://{host}/")).ok_or_else(|| Error::msg(format!("{host} did not offer an icon that could be used.")))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sender_icons_clear(state: St<'_>) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || s.store.clear_favicons()).await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyStats {
