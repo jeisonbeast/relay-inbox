@@ -41,7 +41,7 @@
     ],
     "createUpdaterArtifacts": true,
     "category": "Productivity",
-    "shortDescription": "Private desktop mail for Proton Mail Bridge",
+    "shortDescription": "Private desktop mail for Proton, Gmail and any IMAP mailbox",
     "longDescription": "A fast, private desktop mail client that connects to Proton Mail through Proton Mail Bridge. Blocks trackers, cleans links and keeps everything on your machine.",
     "publisher": "Beast Inc",
     "copyright": "Copyright (c) 2026 Jeison Santana",
@@ -52,6 +52,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "macOS": {
+      "minimumSystemVersion": "14.0"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser"

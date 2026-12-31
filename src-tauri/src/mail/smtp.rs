@@ -51,12 +51,25 @@ fn angle(id: &str) -> String {
 }
 
 pub fn build(account: &Account, out: &Outgoing, files: Vec<FilePart>, draft: bool) -> Result<Message> {
+    compose(account, out, files, draft, None)
+}
+
+/// The copy that is filed in Sent on servers that do not do it themselves. It carries the
+/// same Message-ID as what was sent, so replies thread with it, and it keeps the Bcc line,
+/// which the sent message must not have.
+pub fn build_sent_copy(account: &Account, out: &Outgoing, files: Vec<FilePart>, sent: &Message) -> Result<Message> {
+    let id = message_id_of(sent);
+    compose(account, out, files, false, (!id.is_empty()).then(|| format!("<{id}>")))
+}
+
+fn compose(account: &Account, out: &Outgoing, files: Vec<FilePart>, draft: bool, copy_of: Option<String>) -> Result<Message> {
     let from_addr = if out.from.trim().is_empty() { account.addresses.first().cloned().unwrap_or_default() } else { out.from.clone() };
     let from_addr: lettre::Address = from_addr.trim().parse().map_err(|_| Error::msg("The From address is not valid."))?;
     let name = account.display_name.trim();
     let from = Mailbox::new(if name.is_empty() { None } else { Some(name.to_string()) }, from_addr.clone());
 
-    let mut b = Message::builder().from(from).subject(out.subject.trim()).message_id(None);
+    let keep_bcc = draft || copy_of.is_some();
+    let mut b = Message::builder().from(from).subject(out.subject.trim()).message_id(copy_of);
     for r in &out.to {
         b = b.to(mailbox(r)?);
     }
@@ -66,9 +79,11 @@ pub fn build(account: &Account, out: &Outgoing, files: Vec<FilePart>, draft: boo
     for r in &out.bcc {
         b = b.bcc(mailbox(r)?);
     }
-    if draft {
-        // Keep Bcc in the stored draft so it is still there when the draft is reopened.
+    if keep_bcc {
+        // Keep Bcc in the stored copy so it is still there when it is opened again.
         b = b.keep_bcc();
+    }
+    if draft {
         // A draft may not have recipients yet. It is never handed to SMTP, so give it a
         // placeholder envelope to keep the builder happy.
         let envelope = lettre::address::Envelope::new(Some(from_addr.clone()), vec![from_addr.clone()]).map_err(|e| Error::Smtp(e.to_string()))?;
@@ -143,7 +158,7 @@ pub fn message_id_of(message: &Message) -> String {
     message.headers().get_raw("Message-ID").unwrap_or("").trim().trim_matches(['<', '>']).to_string()
 }
 
-pub fn send(account: &Account, password: &str, message: &Message) -> Result<()> {
+fn transport(account: &Account, password: &str, timeout: u64) -> Result<SmtpTransport> {
     let host = account.smtp_host().to_string();
     let mut tls = TlsParameters::builder(host.clone());
     if is_local(&host) {
@@ -151,12 +166,44 @@ pub fn send(account: &Account, password: &str, message: &Message) -> Result<()> 
         tls = tls.dangerous_accept_invalid_certs(true).dangerous_accept_invalid_hostnames(true);
     }
     let tls = tls.build().map_err(|e| Error::Smtp(e.to_string()))?;
-    let transport = SmtpTransport::builder_dangerous(&host)
+    Ok(SmtpTransport::builder_dangerous(&host)
         .port(account.smtp_port)
         .tls(if account.smtp_security() == "ssl" { Tls::Wrapper(tls) } else { Tls::Required(tls) })
         .credentials(Credentials::new(account.username.clone(), password.to_string()))
-        .timeout(Some(std::time::Duration::from_secs(120)))
-        .build();
+        .timeout(Some(std::time::Duration::from_secs(timeout)))
+        .build())
+}
+
+/// Sign in to the outgoing server without sending anything, so wrong settings show up when
+/// the account is added instead of when the first message fails.
+pub fn check(account: &Account, password: &str) -> Result<()> {
+    let what = format!("Receiving mail works, but the outgoing server {}:{} ", account.smtp_host(), account.smtp_port);
+    match transport(account, password, 20)?.test_connection() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::msg(format!("{what}did not answer like a mail server."))),
+        Err(e) => {
+            let mut text = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(inner) = source {
+                text.push_str(": ");
+                text.push_str(&inner.to_string());
+                source = inner.source();
+            }
+            let lower = text.to_lowercase();
+            let why = if lower.contains("535") || lower.contains("authentication") || lower.contains("credentials") {
+                "rejected the username or password.".to_string()
+            } else if lower.contains("refused") || lower.contains("timed out") || lower.contains("unreachable") || lower.contains("lookup") || lower.contains("resolve") {
+                "could not be reached. Check the server name and port.".to_string()
+            } else {
+                format!("could not be used. Check the port and security setting (465 goes with SSL/TLS, 587 with STARTTLS). Details: {text}")
+            };
+            Err(Error::msg(format!("{what}{why}")))
+        }
+    }
+}
+
+pub fn send(account: &Account, password: &str, message: &Message) -> Result<()> {
+    let transport = transport(account, password, 120)?;
     transport.send(message).map_err(|e| {
         // lettre nests the reason inside its error, so look through the whole chain.
         let mut text = e.to_string();

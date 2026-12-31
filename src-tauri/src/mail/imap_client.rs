@@ -5,7 +5,6 @@ use super::parse::{self, Flags};
 use super::store::Store;
 use crate::error::{Error, Result};
 use imap::types::{Fetch, Flag};
-use imap::{ClientBuilder, ConnectionMode};
 use imap_proto::types::NameAttribute;
 use std::collections::HashSet;
 
@@ -17,17 +16,99 @@ pub fn is_local(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// How long to wait for the server before giving up. Without these a connection that died
+/// quietly (the laptop slept, the VPN dropped) would leave the app waiting for ever.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// While the connection is being set up a silent server almost always means a wrong port or
+/// security setting, so the answer should come quickly.
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn offline(_: std::io::Error) -> Error {
+    Error::BridgeOffline
+}
+
+/// Open the socket with time limits on connecting, reading and writing.
+fn open_socket(host: &str, port: u16) -> Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for addr in (host, port).to_socket_addrs().map_err(offline)? {
+        match std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(tcp) => {
+                tcp.set_read_timeout(Some(SETUP_TIMEOUT)).map_err(offline)?;
+                tcp.set_write_timeout(Some(SETUP_TIMEOUT)).map_err(offline)?;
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.map(offline).unwrap_or(Error::BridgeOffline))
+}
+
+/// One CRLF-terminated line, read a byte at a time so nothing past it is swallowed before
+/// the connection is handed to TLS.
+fn read_line(tcp: &mut std::net::TcpStream) -> Result<String> {
+    use std::io::Read;
+    let mut line = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    while line.len() < 8192 {
+        if tcp.read(&mut byte).map_err(offline)? == 0 {
+            return Err(Error::BridgeOffline);
+        }
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
 /// Bridge serves a self-signed certificate on the loopback interface, so certificate checks are
 /// relaxed there and only there. Any other host gets normal verification.
 pub fn connect(account: &Account, password: &str) -> Result<Session> {
-    let client = ClientBuilder::new(account.host.as_str(), account.imap_port)
-        .mode(if account.security == "ssl" { ConnectionMode::Tls } else { ConnectionMode::StartTls })
-        .danger_skip_tls_verify(is_local(&account.host))
-        .connect()
-        .map_err(|e| match e {
+    use std::io::Write;
+    let host = account.host.as_str();
+    let mut tcp = open_socket(host, account.imap_port)?;
+    let starttls = account.security != "ssl";
+    if starttls {
+        // Greeting, then ask for encryption before anything private is said.
+        let greeting = read_line(&mut tcp)?;
+        if !greeting.starts_with("* ") {
+            return Err(Error::Imap("The server did not answer like a mail server. Check the port and security setting.".into()));
+        }
+        tcp.write_all(b"a0 STARTTLS\r\n").map_err(offline)?;
+        loop {
+            let line = read_line(&mut tcp)?;
+            if line.starts_with("a0 OK") {
+                break;
+            }
+            if line.starts_with("a0 ") {
+                return Err(Error::Imap("The server does not offer STARTTLS on this port. Try SSL/TLS on port 993.".into()));
+            }
+        }
+    }
+    let tls = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(is_local(host))
+        .danger_accept_invalid_hostnames(is_local(host))
+        .build()
+        .map_err(|e| Error::Imap(e.to_string()))?;
+    let stream = tls.connect(host, tcp).map_err(|e| match e {
+        native_tls::HandshakeError::Failure(e) => Error::Imap(format!("Could not set up a secure connection: {e}")),
+        native_tls::HandshakeError::WouldBlock(_) => Error::BridgeOffline,
+    })?;
+    let socket = stream.get_ref().try_clone().map_err(offline)?;
+    let connection: imap::Connection = Box::new(stream);
+    let mut client = imap::Client::new(connection);
+    if !starttls {
+        client.read_greeting().map_err(|e| match e {
             imap::Error::Io(_) | imap::Error::ConnectionLost => Error::BridgeOffline,
             other => Error::Imap(other.to_string()),
         })?;
+    }
+    // Set up: from here on, slow answers (a search over a big mailbox) get more patience.
+    socket.set_read_timeout(Some(IO_TIMEOUT)).map_err(offline)?;
+    socket.set_write_timeout(Some(IO_TIMEOUT)).map_err(offline)?;
     client.login(&account.username, password).map_err(|(e, _)| match e {
         imap::Error::No(_) | imap::Error::Bad(_) => Error::BadCredentials,
         other => other.into(),
@@ -501,6 +582,36 @@ mod live {
         // Gmail: what is left over are labels, not folders.
         assert_eq!(classify("Clients", none, "/", Layout::Gmail), ("label", "Clients".into()));
         assert_eq!(classify("[Gmail]/Sent Mail", &[NameAttribute::Sent], "/", Layout::Gmail).0, "sent");
+    }
+
+    /// Gmail, iCloud and the rest use TLS from the first byte (port 993), which takes a
+    /// different path through `connect` than Bridge's STARTTLS.
+    #[test]
+    #[ignore]
+    fn live_implicit_tls_and_wrong_settings() {
+        let Some((mut account, pass)) = account() else { return eprintln!("RELAYINBOX_TEST_USER not set, skipping") };
+        let Ok(port) = std::env::var("RELAYINBOX_TEST_TLS_PORT") else { return eprintln!("RELAYINBOX_TEST_TLS_PORT not set, skipping") };
+        let starttls_port = account.imap_port;
+        account.imap_port = port.parse().unwrap();
+        account.security = "ssl".into();
+        let mut sess = connect(&account, &pass).expect("login over implicit TLS");
+        assert!(list_folders(&mut sess, Layout::Plain).unwrap().iter().any(|f| f.kind == "inbox"));
+        let _ = sess.logout();
+
+        // A wrong password is reported as such, not as a connection problem.
+        assert!(matches!(connect(&account, "not-the-password"), Err(Error::BadCredentials)));
+
+        // The wrong security setting for a port must fail quickly with a message, never hang.
+        let started = std::time::Instant::now();
+        account.security = "starttls".into();
+        assert!(connect(&account, &pass).is_err(), "STARTTLS against a TLS-only port");
+        account.imap_port = starttls_port;
+        account.security = "ssl".into();
+        assert!(connect(&account, &pass).is_err(), "TLS against a STARTTLS port");
+        // Nothing listening at all.
+        account.imap_port = 9;
+        assert!(matches!(connect(&account, &pass), Err(Error::BridgeOffline)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(40), "took {:?}", started.elapsed());
     }
 
     /// The same server treated as an ordinary provider instead of Bridge.

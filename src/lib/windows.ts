@@ -101,14 +101,20 @@ export async function openPrivately(url: string, proxy: string) {
   }
   // The "view-" windows are given no permissions at all in src-tauri/capabilities.
   const label = `view-${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+  // On Windows a window with different network settings needs a data folder of its own, one
+  // per proxy, or it refuses to open next to the main window.
+  const via = windowProxy(proxy);
+  let tag = 0;
+  for (const ch of via) tag = (tag * 31 + ch.charCodeAt(0)) >>> 0;
   const win = new WebviewWindow(label, {
     url,
+    dataDirectory: `private-${tag.toString(36)}`,
     title: `${host} (private, through the proxy)`,
     width: 1180,
     height: 820,
     minWidth: 480,
     minHeight: 360,
-    proxyUrl: windowProxy(proxy),
+    proxyUrl: via,
     incognito: true,
   });
   return new Promise<void>((resolve, reject) => {

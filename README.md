@@ -17,6 +17,9 @@ Windows is the main target right now. macOS and Linux builds come out of the sam
 | ![Checking where a tracking link really goes before opening it](docs/screenshots/link-check.png) Check where a link really goes before it opens | ![A calendar invitation with Accept, Maybe and Decline](docs/screenshots/invitation.png) Answer invitations in place |
 | ![Writing a reply](docs/screenshots/compose.png) Write with templates, pictures and drafts that save themselves | ![Totals of trackers, links and images dealt with](docs/screenshots/privacy.png) See what has been kept out |
 
+| ![Rules that file mail as it arrives](docs/screenshots/rules.png) Rules that file, label and mark mail as it arrives | ![Picking when a snoozed message comes back](docs/screenshots/snooze.png) Snooze a message until you can deal with it |
+| ![Adding a Gmail account](docs/screenshots/accounts.png) Proton, Gmail, iCloud, Yahoo, Fastmail or any IMAP server | ![An away message with dates](docs/screenshots/auto-reply.png) An away message that never answers newsletters |
+
 ![The dark theme, with an HTML newsletter recoloured to match](docs/screenshots/dark.png)
 
 Screenshots show sample mail.
@@ -32,7 +35,7 @@ Screenshots show sample mail.
 - Reply, reply all, forward, archive, move, label, star, mark unread, one at a time or in bulk, with undo
 - Search as you type in the current folder or everywhere, full-text search through Bridge on Enter
 - Calendar invitations with Accept / Maybe / Decline
-- Attachment preview (pictures, PDF, text, audio, video), print, save as PDF or `.eml`
+- Attachment preview (pictures, PDF, text, audio, video), print, save as PDF or `.eml`. Attachments that can run programs can be saved but are never opened
 - Rules that file, label, star or mark mail as it arrives
 - Snooze a message until later
 - Auto-reply while you are away, which never answers newsletters or other automatic mail
@@ -72,7 +75,7 @@ Grab the installer for your system from the [latest release](https://github.com/
 | System  | File |
 | ------- | ---- |
 | Windows | `Relay.Inbox_x.y.z_x64-setup.exe` |
-| macOS   | `Relay.Inbox_x.y.z_universal.dmg` |
+| macOS 14 or newer | `Relay.Inbox_x.y.z_universal.dmg` |
 | Linux   | `.AppImage` or `.deb` |
 
 The Windows installer is not code-signed yet, so SmartScreen will warn the first time. Choose "More info", then "Run anyway". On macOS, right-click the app and pick Open the first time.
@@ -161,7 +164,7 @@ The workflow needs one repository secret, `TAURI_SIGNING_PRIVATE_KEY`, holding t
 ## Good to know
 
 - Rules, snooze, send later and the auto-reply run inside Relay Inbox, not on the mail server. They work while it is open (in the tray counts) and catch up when it next starts. For an away message that works with the computer off, use your provider's own (for Proton, at mail.proton.me).
-- "Open through proxy" shows the page in a small private window inside Relay Inbox. It is a plain page viewer without tabs, an address bar or downloads, and on macOS it needs macOS 14 or newer.
+- "Open through proxy" shows the page in a small private window inside Relay Inbox. It is a plain page viewer without tabs, an address bar or downloads.
 - Blocking a sender happens in Relay Inbox, not in your Proton account. Proton's own block list, filters and auto-reply are not reachable through Bridge.
 - Conversations are built from the mail Relay Inbox has downloaded: the folder you are in, Sent, your labels and the most recent part of All Mail. A very old message filed away long ago may be missing from a thread until that folder has been opened once.
 - Label chips appear once the label folders have been fetched, a few seconds after the first start.

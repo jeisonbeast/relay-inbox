@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api, errorText } from "./api";
-import { defaultSettings } from "./types";
+import { defaultSettings, mergeSettings } from "./types";
 import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, ScheduledMessage, Settings } from "./types";
 import { plural } from "./lib/format";
 import { whenLabel } from "./lib/when";
@@ -279,7 +279,7 @@ export const useMail = create<State>((set, get) => {
     async init() {
       try {
         const raw = await api.getSettings();
-        if (raw) set({ settings: { ...defaultSettings, ...JSON.parse(raw) } });
+        if (raw) set({ settings: mergeSettings(JSON.parse(raw)) });
       } catch {
         // First run or unreadable settings: defaults are fine.
       }
@@ -297,7 +297,7 @@ export const useMail = create<State>((set, get) => {
     async boot(account) {
       try {
         const raw = await api.getSettings();
-        if (raw) set({ settings: { ...defaultSettings, ...JSON.parse(raw) } });
+        if (raw) set({ settings: mergeSettings(JSON.parse(raw)) });
       } catch {
         // Defaults are fine.
       }

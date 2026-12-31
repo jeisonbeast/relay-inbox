@@ -3,6 +3,28 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.3.1 — 2026-12-31
+
+A hardening release from a full review of the app before wider use.
+
+### Fixed
+- A mail connection that died quietly (the computer slept, the network or VPN dropped) could leave the app waiting for ever. Connections now have time limits and recover on their own.
+- A wrong port or security setting when adding an account now fails within seconds with a plain message instead of hanging.
+- "Open through proxy" could fail to open its window on Windows.
+- One malformed message can no longer close the whole app.
+- On servers that do not file sent mail themselves, the copy in Sent now keeps its Bcc line.
+- A scheduled message whose attachment was moved or deleted is put in Drafts instead of being retried for ever.
+- A broken settings file no longer stops the app from starting.
+
+### Safer
+- Attachments that can run programs (.exe, .bat, .scr, macro-enabled Office files and the like) can be saved but are never opened from Relay Inbox.
+- Adding an account now also signs in to the outgoing server, so wrong sending settings show up at setup instead of on the first message.
+- If a screen fails to draw, you get an explanation and a Reload button instead of an empty window.
+
+### Changed
+- macOS 14 or newer is now required. The private link window added in 0.3.0 depends on it, and that version did not start on older systems.
+- Every provider except Proton has a "Sign-in name" field under Connection details, for mailboxes where the sign-in is not the email address (some iCloud accounts).
+
 ## 0.3.0 — 2026-12-31
 
 ### New

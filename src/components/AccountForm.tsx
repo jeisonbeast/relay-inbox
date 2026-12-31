@@ -46,7 +46,7 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
 
   const pick = (id: ProviderId) => {
     setForm((f) => ({ ...f, provider: id, ...providerOf(id).server }));
-    if (id !== "other") setLogin("");
+    if (id === "proton") setLogin("");
     setAdvanced(id === "other");
     setTested("");
     setError("");
@@ -61,7 +61,7 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
 
   const input = (): AccountInput => ({
     ...form,
-    username: (custom && login.trim()) || email.trim(),
+    username: (who.id !== "proton" && login.trim()) || email.trim(),
     host: form.host.trim(),
     // Most providers name the two servers alike, so an empty outgoing server is guessed.
     smtpHost: (form.smtpHost ?? "").trim() || (custom ? form.host.trim().replace(/^imap\./i, "smtp.") : ""),
@@ -215,9 +215,9 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
               </label>
             </>
           )}
-          {custom && (
+          {who.id !== "proton" && (
             <label className="span-all">
-              <span>Sign-in name <em>only if it is not your email address</em></span>
+              <span>Sign-in name <em>{who.id === "icloud" ? "if signing in fails, try the part of your address before the @" : "only if it is not your email address"}</em></span>
               <input className="field" value={login} onChange={(e) => { setLogin(e.target.value); setTested(""); setError(""); }} spellCheck={false} autoComplete="off" />
             </label>
           )}

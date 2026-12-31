@@ -320,3 +320,23 @@ export interface Draft {
   /** Set when this was opened from the Drafts folder. */
   draftUid?: number;
 }
+
+/**
+ * Saved settings laid over the defaults. Anything with the wrong shape (a file edited by
+ * hand, or written by a newer version) falls back to its default instead of breaking the app.
+ */
+export function mergeSettings(saved: unknown): Settings {
+  const out: Settings = { ...defaultSettings };
+  if (!saved || typeof saved !== "object") return out;
+  const source = saved as Record<string, unknown>;
+  const target = out as unknown as Record<string, unknown>;
+  for (const [key, fallback] of Object.entries(defaultSettings)) {
+    const value = source[key];
+    if (value === undefined || value === null) continue;
+    const same = Array.isArray(fallback) ? Array.isArray(value) : typeof value === typeof fallback && !Array.isArray(value);
+    if (same) target[key] = value;
+  }
+  out.rules = out.rules.filter((r) => r && typeof r === "object" && Array.isArray(r.conditions));
+  out.snoozed = out.snoozed.filter((x) => x && typeof x === "object" && typeof x.messageId === "string" && typeof x.until === "number");
+  return out;
+}

@@ -1175,3 +1175,11 @@ body.is-dragging-mail .mail-frame { pointer-events: none; }
 .link-caption { font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); margin: 10px 0 4px; }
 .link-caption:first-child { margin-top: 0; }
 .link-url.is-original p { color: var(--muted); font-size: 12px; max-height: 7.5em; overflow-y: auto; user-select: text; }
+
+/* ---------- last-resort error screen ---------- */
+.crash { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 40px; text-align: center; background: var(--bg); color: var(--text); }
+.crash h1 { font: 650 22px var(--font-display); }
+.crash p { color: var(--muted); max-width: 30em; line-height: 1.55; }
+.crash pre { max-width: min(640px, 90vw); max-height: 9em; overflow: auto; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; text-align: left; white-space: pre-wrap; user-select: text; }
+.crash-actions { display: flex; gap: 8px; margin-top: 4px; }
+.crash small { color: var(--faint); font-size: 12px; margin-top: 6px; }

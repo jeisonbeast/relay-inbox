@@ -67,7 +67,10 @@ fn unescape(value: &str) -> String {
 
 fn mailto(value: &str) -> String {
     let v = value.trim();
-    let v = if v.len() >= 7 && v[..7].eq_ignore_ascii_case("mailto:") { &v[7..] } else { v };
+    let v = match v.get(..7) {
+        Some(head) if head.eq_ignore_ascii_case("mailto:") => &v[7..],
+        _ => v,
+    };
     v.to_ascii_lowercase()
 }
 

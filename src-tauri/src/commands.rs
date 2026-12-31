@@ -58,7 +58,16 @@ fn apply_remote(s: &AppState, account: &str, p: &Pending) -> Result<()> {
 
             // The mail is out. Housekeeping below must not turn a successful send into an error.
             if !acc.files_sent_itself() {
-                let bytes = message.formatted();
+                // Bcc is stripped from what goes out, so the filed copy is built separately
+                // when there is one to remember.
+                let bytes = if outgoing.bcc.is_empty() {
+                    message.formatted()
+                } else {
+                    collect_files(s, account, &outgoing.attachments)
+                        .and_then(|files| smtp::build_sent_copy(&acc, outgoing, files, &message))
+                        .map(|copy| copy.formatted())
+                        .unwrap_or_else(|_| message.formatted())
+                };
                 let _ = s.with_session(account, Lane::Ui, |sess| {
                     match imapc::list_folders(sess, acc.layout())?.into_iter().find(|f| f.kind == "sent") {
                         Some(sent) => imapc::append(sess, &sent.path, &bytes, false),
@@ -91,7 +100,8 @@ fn apply_local(s: &AppState, account: &str, p: &Pending) -> Result<()> {
 /// and sent again.
 fn rescue_to_drafts(s: &AppState, account: &str, outgoing: &Outgoing) -> Result<()> {
     let acc = s.account(account)?;
-    let files = collect_files(s, account, &outgoing.attachments)?;
+    // A file that has been moved or deleted since must not cost the person the message itself.
+    let files = collect_files(s, account, &outgoing.attachments).unwrap_or_default();
     let bytes = smtp::build(&acc, outgoing, files, true)?.formatted();
     s.with_session(account, Lane::Ui, |sess| {
         let drafts = imapc::list_folders(sess, acc.layout())?
@@ -224,6 +234,7 @@ pub async fn account_test(state: St<'_>, input: AccountInput) -> Result<u32> {
         let mut sess = imapc::connect(&account, &password)?;
         let count = sess.list(Some(""), Some("*"))?.len() as u32;
         let _ = sess.logout();
+        smtp::check(&account, &password)?;
         Ok(count)
     })
     .await
@@ -243,9 +254,10 @@ pub async fn account_save(app: AppHandle, state: St<'_>, input: AccountInput) ->
         }
         let password = if input.password.is_empty() { s.password(&account.id)? } else { input.password.trim().to_string() };
 
-        // Refuse to save settings that do not work.
+        // Refuse to save settings that do not work, for receiving or for sending.
         let mut sess = imapc::connect(&account, &password)?;
         let _ = sess.logout();
+        smtp::check(&account, &password)?;
 
         s.set_password(&account.id, &password)?;
         s.store.save_account(&account)?;
@@ -505,14 +517,32 @@ pub async fn attachment_save(state: St<'_>, account: String, folder: String, uid
 }
 
 /// Write the attachment to a temp folder and hand it to the system's default app.
+/// File types that run code when opened. Double-clicking one of these in a mail program is
+/// how most mail-borne malware gets started, so they can be saved but are never launched.
+const RUNNABLE: &[&str] = &[
+    "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "cpl", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+    "lnk", "url", "reg", "jar", "jnlp", "iso", "img", "vhd", "vhdx", "dll", "sys", "application", "gadget", "msc", "inf", "scf",
+    "app", "command", "sh", "bash", "zsh", "csh", "ksh", "run", "bin", "desktop", "appimage", "deb", "rpm", "pkg", "dmg", "workflow", "action", "scpt", "applescript",
+    "py", "pyw", "rb", "pl", "php", "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "sldm",
+];
+
+pub fn is_runnable(name: &str) -> bool {
+    let lower = name.trim().trim_end_matches('.').to_lowercase();
+    lower.rsplit('.').next().is_some_and(|ext| lower.contains('.') && RUNNABLE.contains(&ext))
+}
+
 #[tauri::command]
 pub async fn attachment_open(app: AppHandle, state: St<'_>, account: String, folder: String, uid: u32, index: usize) -> Result<()> {
     let s = state.inner().clone();
     let path: PathBuf = blocking(move || {
         let data = parse::attachment(&raw_message(&s, &account, &folder, uid)?, index)?;
+        let name = safe_file_name(&data.name);
+        if is_runnable(&name) {
+            return Err(Error::msg(format!("{name} is a kind of file that can run programs, so Relay Inbox will not open it. If you trust the sender, save it and open it yourself.")));
+        }
         let dir = std::env::temp_dir().join("RelayInbox").join(format!("{uid}-{index}"));
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join(safe_file_name(&data.name));
+        let path = dir.join(name);
         std::fs::write(&path, data.bytes)?;
         Ok(path)
     })
@@ -1193,6 +1223,22 @@ mod tests {
         let queued = run_or_queue(&s, "o", Pending::Send { outgoing: Box::new(outgoing.clone()), replied_to: None, draft: None }).unwrap();
         assert!(!queued, "the server is up, so it goes out now");
         assert_eq!(sent_count(&s), before + 1, "a copy is filed in Sent on servers that do not do it themselves");
+        let filed = s
+            .with_session("o", Lane::Ui, |sess| {
+                let sent = imapc::list_folders(sess, crate::mail::model::Layout::Plain)?.into_iter().find(|f| f.kind == "sent").unwrap();
+                sess.select(&sent.path)?;
+                let newest = sess.uid_search("ALL")?.into_iter().max().unwrap();
+                Ok(String::from_utf8_lossy(&imapc::fetch_raw(sess, &sent.path, newest)?).into_owned())
+            })
+            .unwrap();
+        assert!(filed.contains("Bcc: hidden@example.org"), "the filed copy remembers who was blind-copied");
+        let went_out = std::fs::read_dir("/tmp/smtp-sink").unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "eml")).max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).unwrap();
+        let went_out = std::fs::read_to_string(went_out).unwrap();
+        assert!(!went_out.to_lowercase().contains("bcc:"), "what recipients get never names the blind copies");
+        let id = |text: &str| text.lines().find(|l| l.to_lowercase().starts_with("message-id:")).map(|l| l.trim().to_string());
+        assert_eq!(id(&filed), id(&went_out), "same Message-ID, so replies thread with the filed copy");
+        smtp::check(&account, "bridgepass").expect("the outgoing server accepts the sign-in");
+        assert!(smtp::check(&account, "wrong").is_err());
 
         // The same account marked as Gmail leaves filing to the server.
         account.provider = "gmail".into();
@@ -1290,6 +1336,16 @@ mod tests {
             imapc::delete_mailbox(sess, &snoozed)
         })
         .unwrap();
+    }
+
+    #[test]
+    fn files_that_run_code_are_recognised() {
+        for name in ["invoice.exe", "Invoice.PDF.exe", "run.BAT", "photo.jpg.scr", "macro.docm", "setup.msi", "script.ps1", "disk.iso", "shortcut.lnk", "tool.sh", "App.dmg", "trailing.exe."] {
+            assert!(is_runnable(name), "{name}");
+        }
+        for name in ["invoice.pdf", "photo.jpg", "notes.txt", "report.docx", "sheet.xlsx", "archive.zip", "exe", "README", "song.mp3"] {
+            assert!(!is_runnable(name), "{name}");
+        }
     }
 
     #[test]
