@@ -121,6 +121,7 @@ pub fn run() {
             commands::unsubscribe_one_click,
             commands::unsubscribe_mailto,
             commands::privacy_stats,
+            commands::proxy_test,
             commands::settings_get,
             commands::settings_set,
             commands::cache_stats,

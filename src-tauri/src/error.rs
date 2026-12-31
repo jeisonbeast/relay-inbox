@@ -32,7 +32,7 @@ impl From<imap::Error> for Error {
     fn from(e: imap::Error) -> Self {
         match e {
             imap::Error::Io(_) | imap::Error::ConnectionLost => Error::BridgeOffline,
-            imap::Error::No(ref m) if m.to_lowercase().contains("auth") || m.to_lowercase().contains("login") => {
+            imap::Error::No(ref m) if m.information.to_lowercase().contains("auth") || m.information.to_lowercase().contains("login") => {
                 Error::BadCredentials
             }
             other => Error::Imap(other.to_string()),

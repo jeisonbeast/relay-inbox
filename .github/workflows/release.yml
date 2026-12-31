@@ -72,14 +72,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${{ steps.plan.outputs.version }}"
-          find_draft() { gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"v$version\" and .draft) | .id" | head -n 1; }
-          # An earlier run that failed part-way leaves its draft behind. Reuse it instead of piling up copies.
-          id=$(find_draft)
+          title="Relay Inbox $version"
+          # Drafts left behind by a run that failed part-way would only get in the way. Start clean.
+          for old in $(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft and .name == \"$title\") | .id"); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$old"
+          done
+          # Take the id from GitHub's answer. Listing releases straight after creating one can
+          # come back without it.
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="v$version" -f target_commitish="$GITHUB_SHA" -f name="$title" \
+            -F body=@notes.md -F draft=true --jq .id)
           if [ -z "$id" ]; then
-            gh release create "v$version" --draft --target "$GITHUB_SHA" --title "Relay Inbox $version" --notes-file notes.md
-            id=$(find_draft)
-          else
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f target_commitish="$GITHUB_SHA" -F body=@notes.md > /dev/null
+            echo "::error::GitHub did not return an id for the new draft release."
+            exit 1
           fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
 

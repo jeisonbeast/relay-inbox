@@ -36,8 +36,10 @@ export const api = {
   searchServer: (account: string, folder: string, query: string) => call<MessageSummary[]>("search_server", { account, folder, query }),
   contacts: (account: string, query: string) => call<Contact[]>("contacts", { account, query }),
 
-  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean) =>
-    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks }),
+  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null) =>
+    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy }),
+  /** Resolves with the IP address the outside world sees through the proxy. */
+  proxyTest: (proxy: string) => call<string>("proxy_test", { proxy }),
   headers: (account: string, folder: string, uid: number) => call<string>("message_headers", { account, folder, uid }),
   saveAttachment: (account: string, folder: string, uid: number, index: number, path: string) =>
     call<void>("attachment_save", { account, folder, uid, index, path }),

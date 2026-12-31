@@ -182,7 +182,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function detail(m: Stored, loadImages: boolean): MessageDetail {
   const s = m.seed;
   return {
-    account: m.account, invite: s.invite ?? null,
+    account: m.account, invite: s.invite ?? null, imagesProxied: false, imagesFailed: 0,
     uid: m.uid, folder: m.folder, messageId: m.messageId, references: [], subject: m.subject, from: m.from, to: m.to,
     cc: [], bcc: [], replyTo: [], date: m.date, html: s.html, text: s.html.replace(/<[^>]+>/g, " "), isHtml: !s.plain,
     attachments: (s.attachments ?? []).map((a, index) => ({ index, ...a })),
@@ -258,6 +258,7 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
     case "privacy_stats":
       return { allTime: { trackers: 1284, links: 3907, images: 5120, unsubscribes: 41, messages: 2210 }, last30: { trackers: 212, links: 640, images: 811, unsubscribes: 6, messages: 388 } };
     case "outbox_count": return 0;
+    case "proxy_test": return "185.159.157.12";
     case "save_draft": return 999;
     case "send_message": return false;
     case "attachment_data": return { name: "note.txt", mime: "text/plain", base64: btoa("This is where the attachment would be shown.") };

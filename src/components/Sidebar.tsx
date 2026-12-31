@@ -102,8 +102,10 @@ export function Sidebar() {
   const [prompt, setPrompt] = useState<Prompt | null>(null);
 
   const system = SYSTEM_ORDER.map((k) => folders.find((f) => f.kind === k)).filter((f): f is Folder => !!f);
-  const custom = folders.filter((f) => f.kind === "folder");
-  const labels = folders.filter((f) => f.kind === "label");
+  // Servers list folders in whatever order they like; people expect A to Z, with 2 before 10.
+  const byName = (a: Folder, b: Folder) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+  const custom = folders.filter((f) => f.kind === "folder").sort(byName);
+  const labels = folders.filter((f) => f.kind === "label").sort(byName);
   const other = folders.filter((f) => f.kind === "other");
 
   return (

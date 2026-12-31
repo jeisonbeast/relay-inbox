@@ -352,14 +352,15 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const trusted = s.settings.trustedSenders.includes(sender);
   const [images, setImages] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const loadImages = images ?? (!s.settings.blockImages || trusted);
+  const proxy = s.settings.imageProxy.trim();
+  const loadImages = images ?? (!s.settings.blockImages || trusted || (!!proxy && s.settings.proxyAutoLoad));
   const setFocusDetail = s.setDetail;
 
   useEffect(() => {
     if (!expanded) return;
     let live = true;
     setError("");
-    api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks)
+    api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy || null)
       .then((d) => {
         if (!live) return;
         setDetail(d);
@@ -369,7 +370,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
     return () => {
       live = false;
     };
-  }, [expanded, row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, focus, setFocusDetail, attempt]);
+  }, [expanded, row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy, focus, setFocusDetail, attempt]);
 
   // Keep the store's copy in step: it is what Reply and the keyboard shortcuts work from.
   const published = s.detail;
@@ -510,7 +511,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
             <div className="notice">
               <ImageOff size={15} />
               <span>Remote images are hidden to protect your privacy.</span>
-              <button type="button" onClick={() => setImages(true)}>Show images</button>
+              <button type="button" onClick={() => setImages(true)}>{proxy ? "Show images through the proxy" : "Show images"}</button>
               {!trusted && sender && (
                 <button
                   type="button"
@@ -525,8 +526,19 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
             </div>
           )}
 
+          {detail.imagesProxied && detail.imagesFailed > 0 && (
+            <div className="notice">
+              <ImageOff size={15} />
+              <span>
+                {plural(detail.imagesFailed, "image")} could not be loaded through the proxy. Nothing was fetched directly.
+              </span>
+              <button type="button" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+            </div>
+          )}
+
           <div className={`letter-body${detail.isHtml ? " is-html" : ""}${invert ? " is-inverted" : ""}`}>
-            <MailFrame html={detail.html} themed={!detail.isHtml} allowRemote={detail.imagesLoaded} invert={invert} onLink={(h) => void onLink(h)} />
+            {/* Proxied pictures arrive embedded, so the frame stays cut off from the network. */}
+            <MailFrame html={detail.html} themed={!detail.isHtml} allowRemote={detail.imagesLoaded && !detail.imagesProxied} invert={invert} onLink={(h) => void onLink(h)} />
           </div>
 
           {detail.attachments.length > 0 && (

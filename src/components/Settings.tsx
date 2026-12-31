@@ -175,6 +175,23 @@ function Privacy() {
   const update = useMail((s) => s.updateSettings);
   const [stats, setStats] = useState<{ allTime: PrivacyTotals; last30: PrivacyTotals } | null>(null);
   const [range, setRange] = useState<"last30" | "allTime">("last30");
+  const [proxyText, setProxyText] = useState(settings.imageProxy);
+  const [proxyNote, setProxyNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  const testProxy = async () => {
+    setTesting(true);
+    setProxyNote(null);
+    update({ imageProxy: proxyText.trim() });
+    try {
+      const ip = await api.proxyTest(proxyText.trim());
+      setProxyNote({ ok: true, text: `Working. Through this proxy the outside world sees ${ip}.` });
+    } catch (e) {
+      setProxyNote({ ok: false, text: errorText(e) });
+    } finally {
+      setTesting(false);
+    }
+  };
 
   useEffect(() => {
     void api.privacyStats().then(setStats).catch(() => {});
@@ -207,6 +224,25 @@ function Privacy() {
       </Item>
       <Item title="Show where a link goes before opening it" text="Click-tracking and suspicious links are always shown first, whatever this is set to.">
         <Toggle label="Confirm links" checked={settings.confirmLinks} onChange={(confirmLinks) => update({ confirmLinks })} />
+      </Item>
+
+      <h3>Image proxy</h3>
+      <p className="muted">Fetch remote pictures through a proxy, so senders see the proxy's address instead of yours. Works with HTTP and SOCKS5 proxies.</p>
+      <div className="proxy-row">
+        <input
+          className="field"
+          value={proxyText}
+          onChange={(e) => { setProxyText(e.target.value); setProxyNote(null); }}
+          onBlur={() => update({ imageProxy: proxyText.trim() })}
+          placeholder="socks5://127.0.0.1:1080 or http://user:password@host:3128"
+          spellCheck={false}
+          autoComplete="off"
+        />
+        <button type="button" className="btn" disabled={!proxyText.trim() || testing} onClick={() => void testProxy()}>{testing ? "Testing..." : "Test"}</button>
+      </div>
+      {proxyNote && <p className={proxyNote.ok ? "form-ok" : "form-error"}>{proxyNote.text}</p>}
+      <Item title="Show images automatically when the proxy is on" text="Senders can still tell that a picture was fetched, just not from where.">
+        <Toggle label="Show images automatically through the proxy" checked={settings.proxyAutoLoad && !!settings.imageProxy} onChange={(proxyAutoLoad) => update({ proxyAutoLoad })} />
       </Item>
 
       <h3>Senders allowed to load images</h3>

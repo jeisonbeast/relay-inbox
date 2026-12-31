@@ -4,12 +4,12 @@ use super::model::{Account, Folder, MessageSummary};
 use super::parse::{self, Flags};
 use super::store::Store;
 use crate::error::{Error, Result};
-use imap::types::{Fetch, Flag, NameAttribute};
-use native_tls::{TlsConnector, TlsStream};
+use imap::types::{Fetch, Flag};
+use imap::{ClientBuilder, ConnectionMode};
+use imap_proto::types::NameAttribute;
 use std::collections::HashSet;
-use std::net::TcpStream;
 
-pub type Session = imap::Session<TlsStream<TcpStream>>;
+pub type Session = imap::Session<imap::Connection>;
 
 const SUMMARY_QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.3072>)";
 
@@ -19,26 +19,15 @@ pub fn is_local(host: &str) -> bool {
 
 /// Bridge serves a self-signed certificate on the loopback interface, so certificate checks are
 /// relaxed there and only there. Any other host gets normal verification.
-pub fn tls_for(host: &str) -> Result<TlsConnector> {
-    let mut b = TlsConnector::builder();
-    if is_local(host) {
-        b.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
-    }
-    b.build().map_err(|e| Error::msg(format!("Could not set up encryption: {e}")))
-}
-
 pub fn connect(account: &Account, password: &str) -> Result<Session> {
-    let tls = tls_for(&account.host)?;
-    let addr = (account.host.as_str(), account.imap_port);
-    let client = if account.security == "ssl" {
-        imap::connect(addr, &account.host, &tls)
-    } else {
-        imap::connect_starttls(addr, &account.host, &tls)
-    }
-    .map_err(|e| match e {
-        imap::Error::Io(_) | imap::Error::ConnectionLost => Error::BridgeOffline,
-        other => Error::Imap(other.to_string()),
-    })?;
+    let client = ClientBuilder::new(account.host.as_str(), account.imap_port)
+        .mode(if account.security == "ssl" { ConnectionMode::Tls } else { ConnectionMode::StartTls })
+        .danger_skip_tls_verify(is_local(&account.host))
+        .connect()
+        .map_err(|e| match e {
+            imap::Error::Io(_) | imap::Error::ConnectionLost => Error::BridgeOffline,
+            other => Error::Imap(other.to_string()),
+        })?;
     client.login(&account.username, password).map_err(|(e, _)| match e {
         imap::Error::No(_) | imap::Error::Bad(_) => Error::BadCredentials,
         other => other.into(),
@@ -54,17 +43,15 @@ pub fn encode_name(name: &str) -> String {
 }
 
 fn classify(path: &str, attrs: &[NameAttribute]) -> (&'static str, String) {
+    // Servers other than Bridge mark their special folders with these attributes.
     let special = attrs.iter().find_map(|a| match a {
-        NameAttribute::Custom(c) => match c.to_ascii_lowercase().as_str() {
-            "\\sent" => Some("sent"),
-            "\\drafts" => Some("drafts"),
-            "\\trash" => Some("trash"),
-            "\\junk" => Some("spam"),
-            "\\archive" => Some("archive"),
-            "\\all" => Some("all"),
-            "\\flagged" => Some("starred"),
-            _ => None,
-        },
+        NameAttribute::Sent => Some("sent"),
+        NameAttribute::Drafts => Some("drafts"),
+        NameAttribute::Trash => Some("trash"),
+        NameAttribute::Junk => Some("spam"),
+        NameAttribute::Archive => Some("archive"),
+        NameAttribute::All => Some("all"),
+        NameAttribute::Flagged => Some("starred"),
         _ => None,
     });
     let decoded = decode_name(path);
@@ -109,7 +96,7 @@ fn folder_counts(sess: &mut Session, path: &str) -> Result<(u32, u32)> {
 /// Drop notices the server sent on the side. Nothing reads them, and left alone they pile up
 /// for as long as the connection lives.
 pub fn drain(sess: &mut Session) {
-    while sess.unsolicited_responses.try_recv().is_ok() {}
+    let _ = sess.take_all_unsolicited();
 }
 
 pub fn list_folders(sess: &mut Session) -> Result<Vec<Folder>> {
@@ -291,10 +278,27 @@ pub fn unseen_uids(sess: &mut Session, folder: &str) -> Result<Vec<u32>> {
     Ok(sess.uid_search("UNSEEN")?.into_iter().collect())
 }
 
+/// Append a message. Servers with UIDPLUS (Bridge has it) answer with the UID it was given.
+fn append_with_uid(sess: &mut Session, folder: &str, message: &[u8], draft: bool) -> Result<Option<u32>> {
+    let mut cmd = sess.append(folder, message);
+    cmd.flag(Flag::Seen);
+    if draft {
+        cmd.flag(Flag::Draft);
+    }
+    let appended = cmd.finish()?;
+    use imap_proto::types::UidSetMember;
+    Ok(appended.uids.and_then(|set| {
+        set.into_iter()
+            .map(|member| match member {
+                UidSetMember::Uid(uid) => uid,
+                UidSetMember::UidRange(range) => *range.end(),
+            })
+            .max()
+    }))
+}
+
 pub fn append(sess: &mut Session, folder: &str, message: &[u8], draft: bool) -> Result<()> {
-    let flags: &[Flag] = if draft { &[Flag::Draft, Flag::Seen] } else { &[Flag::Seen] };
-    sess.append_with_flags(folder, message, flags)?;
-    Ok(())
+    append_with_uid(sess, folder, message, draft).map(|_| ())
 }
 
 fn quote(s: &str) -> String {
@@ -351,8 +355,11 @@ pub fn uids_by_message_id(sess: &mut Session, folder: &str, message_id: &str) ->
 
 /// Append and report the UID the message was given.
 pub fn append_tracked(sess: &mut Session, folder: &str, message: &[u8], draft: bool, message_id: &str) -> Result<Option<u32>> {
-    append(sess, folder, message, draft)?;
-    Ok(uids_by_message_id(sess, folder, message_id)?.into_iter().max())
+    match append_with_uid(sess, folder, message, draft)? {
+        Some(uid) => Ok(Some(uid)),
+        // No UIDPLUS: find it again by its Message-ID.
+        None => Ok(uids_by_message_id(sess, folder, message_id)?.into_iter().max()),
+    }
 }
 
 /// Put messages back where they came from. Returns how many were found and moved.
@@ -374,9 +381,9 @@ pub fn move_back(sess: &mut Session, from: &str, to: &str, message_ids: &[String
 /// Wait in IMAP IDLE on the selected mailbox. True when the server reported a change, false
 /// when the timeout passed quietly.
 pub fn idle(sess: &mut Session, timeout: std::time::Duration) -> Result<bool> {
-    use imap::extensions::idle::WaitOutcome;
-    let handle = sess.idle()?;
-    let changed = matches!(handle.wait_with_timeout(timeout)?, WaitOutcome::MailboxChanged);
+    use imap::extensions::idle::{stop_on_any, WaitOutcome};
+    let outcome = sess.idle().timeout(timeout).keepalive(false).wait_while(stop_on_any)?;
+    let changed = matches!(outcome, WaitOutcome::MailboxChanged);
     drain(sess);
     Ok(changed)
 }
@@ -429,7 +436,7 @@ mod live {
             account.username
         );
         // Appended without \Seen so it counts as new mail.
-        sess.append("INBOX", raw.as_bytes()).expect("append");
+        sess.append("INBOX", raw.as_bytes()).finish().expect("append");
 
         let inbox = list_folders(&mut sess).unwrap().into_iter().find(|f| f.kind == "inbox").unwrap();
         assert!(inbox.total >= 1 && inbox.unread >= 1, "folder counts should be real numbers, got {} / {}", inbox.total, inbox.unread);
@@ -469,7 +476,7 @@ mod live {
         assert!(store.list("test", &trash, 50).unwrap().iter().all(|m| m.subject != subject), "still {} in trash", left.total);
 
         // Labels: on Bridge a copy into Labels/X applies the label. Any server can copy.
-        sess.append("INBOX", raw.as_bytes()).expect("append again");
+        sess.append("INBOX", raw.as_bytes()).finish().expect("append again");
         sync_folder(&mut sess, &store, "test", "INBOX", 50).unwrap();
         let again = store.list("test", "INBOX", 50).unwrap().into_iter().find(|m| m.subject == subject).expect("second copy listed");
         assert_eq!(again.thread_id, format!("{stamp}@selftest"));
@@ -495,7 +502,7 @@ mod live {
         let pusher = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(400));
             let mut other = connect(&acc2, &pass2).unwrap();
-            other.append("INBOX", b"Subject: Relay Inbox self-test push\r\n\r\nping\r\n").unwrap();
+            other.append("INBOX", b"Subject: Relay Inbox self-test push\r\n\r\nping\r\n").finish().unwrap();
             let _ = other.logout();
         });
         assert!(idle(&mut sess, std::time::Duration::from_secs(8)).expect("idle"), "IDLE should wake up on new mail");
@@ -507,7 +514,7 @@ mod live {
         // Moving into a folder whose name has a space must use MOVE, not fall back.
         let spaced = encode_name(&format!("Folders/Self test space {stamp}"));
         create_mailbox(&mut sess, &spaced).expect("create spaced folder");
-        sess.append("INBOX", raw.as_bytes()).unwrap();
+        sess.append("INBOX", raw.as_bytes()).finish().unwrap();
         let fresh = uids_by_message_id(&mut sess, "INBOX", &format!("{stamp}@selftest")).unwrap();
         sess.select("INBOX").unwrap();
         sess.uid_mv(fresh.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","), &spaced).expect("MOVE into a name with a space");

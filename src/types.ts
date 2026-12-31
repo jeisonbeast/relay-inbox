@@ -106,6 +106,9 @@ export interface MessageDetail {
   privacy: PrivacyReport;
   unsubscribe: Unsubscribe;
   imagesLoaded: boolean;
+  /** Pictures were fetched through the proxy and are embedded; the window must not fetch any. */
+  imagesProxied: boolean;
+  imagesFailed: number;
   invite: Invite | null;
 }
 
@@ -203,6 +206,10 @@ export interface Settings {
   templates: Template[];
   /** New mail from these addresses goes straight to Spam. */
   blockedSenders: string[];
+  /** Fetch remote pictures through this proxy instead of straight from the sender. */
+  imageProxy: string;
+  /** With a proxy set, show pictures without asking each time. */
+  proxyAutoLoad: boolean;
 }
 
 export const defaultSettings: Settings = {
@@ -223,6 +230,8 @@ export const defaultSettings: Settings = {
   closeToTray: false,
   templates: [],
   blockedSenders: [],
+  imageProxy: "",
+  proxyAutoLoad: false,
 };
 
 /** What the composer is working on. */

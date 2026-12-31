@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::mail::model::*;
 use crate::mail::sanitize::Options;
 use crate::mail::smtp::FilePart;
-use crate::mail::{ics, imap_client as imapc, links, parse, smtp, unsubscribe};
+use crate::mail::{ics, imap_client as imapc, links, parse, remote_images, smtp, unsubscribe};
 use crate::state::{AppState, Lane};
 use crate::watch;
 use base64::Engine;
@@ -387,13 +387,30 @@ fn raw_message(s: &AppState, account: &str, folder: &str, uid: u32) -> Result<Ve
 }
 
 #[tauri::command]
-pub async fn message(state: St<'_>, account: String, folder: String, uid: u32, load_images: bool, clean_links: bool) -> Result<MessageDetail> {
+pub async fn message(state: St<'_>, account: String, folder: String, uid: u32, load_images: bool, clean_links: bool, proxy: Option<String>) -> Result<MessageDetail> {
     let s = state.inner().clone();
     blocking(move || {
         let first_open = s.store.body(&account, &folder, uid)?.is_none();
         let raw = raw_message(&s, &account, &folder, uid)?;
         let mut detail = parse::detail(&raw, &folder, uid, Options { load_images, clean_links })?;
         detail.account = account;
+        if let Some(proxy) = proxy.as_deref().map(str::trim).filter(|p| !p.is_empty() && load_images) {
+            // From here on the window is told not to fetch anything itself, so a proxy that is
+            // down means blank pictures, never a direct connection to the sender.
+            detail.images_proxied = true;
+            match remote_images::client(proxy) {
+                Ok(client) => {
+                    let inlined = remote_images::inline(&detail.html, &client);
+                    detail.html = inlined.html;
+                    detail.images_failed = inlined.failed;
+                }
+                Err(_) => {
+                    let blanked = remote_images::inline_with(&detail.html, |_| None);
+                    detail.html = blanked.html;
+                    detail.images_failed = blanked.failed;
+                }
+            }
+        }
         if first_open {
             // Count what was blocked once per message, the first time it is read.
             let p = &detail.privacy;
@@ -878,6 +895,12 @@ pub async fn unsubscribe_mailto(state: St<'_>, account: String, from: String, ma
     .await
 }
 
+/// Check a proxy address and report the IP address the outside world sees through it.
+#[tauri::command]
+pub async fn proxy_test(proxy: String) -> Result<String> {
+    blocking(move || remote_images::exit_ip(&remote_images::client(&proxy)?)).await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyStats {
@@ -980,7 +1003,7 @@ mod tests {
 
         let stamp = chrono::Utc::now().timestamp();
         let raw = format!("Subject: Relay Inbox queue test {stamp}\r\nMessage-ID: <q{stamp}@selftest>\r\n\r\nhi\r\n");
-        s.with_session("q", Lane::Ui, |sess| Ok(sess.append("INBOX", raw.as_bytes())?)).unwrap();
+        s.with_session("q", Lane::Ui, |sess| Ok(sess.append("INBOX", raw.as_bytes()).finish().map(|_| ())?)).unwrap();
         s.with_session("q", Lane::Ui, |sess| imapc::sync_folder(sess, &s.store, "q", "INBOX", 50)).unwrap();
         let uid = s.store.uids_by_message_id("q", "INBOX", &format!("q{stamp}@selftest")).unwrap()[0];
 

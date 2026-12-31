@@ -6,12 +6,12 @@ use super::sanitize::{self, Options};
 use super::unsubscribe;
 use crate::error::{Error, Result};
 use base64::Engine;
-use mail_parser::{Address, HeaderValue, Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::{AddressList, Message, MessageParser, MessagePart, TextList};
 use std::collections::HashMap;
 
-fn contacts(addr: Option<&Address>) -> Vec<Contact> {
+fn contacts(addr: Option<AddressList>) -> Vec<Contact> {
     let Some(addr) = addr else { return vec![] };
-    addr.iter()
+    addr.mailboxes()
         .filter_map(|a| {
             let email = a.address()?.to_string();
             Some(Contact { name: a.name().unwrap_or("").trim().to_string(), email })
@@ -19,16 +19,21 @@ fn contacts(addr: Option<&Address>) -> Vec<Contact> {
         .collect()
 }
 
-fn first_contact(addr: Option<&Address>) -> Contact {
+fn first_contact(addr: Option<AddressList>) -> Contact {
     contacts(addr).into_iter().next().unwrap_or(Contact { name: String::new(), email: String::new() })
 }
 
-fn id_list(v: &HeaderValue) -> Vec<String> {
-    match v {
-        HeaderValue::Text(t) => vec![t.to_string()],
-        HeaderValue::TextList(l) => l.iter().map(|s| s.to_string()).collect(),
-        _ => vec![],
-    }
+fn id_list(v: Option<TextList>) -> Vec<String> {
+    v.map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
+}
+
+/// A header exactly as it was written, for the few we read by hand.
+fn header_text(msg: &Message, name: &str) -> Option<String> {
+    msg.headers().get(name).map(|h| String::from_utf8_lossy(h.raw_value()).trim().to_string())
+}
+
+fn is_html(part: &MessagePart) -> bool {
+    part.is_content_type("text", "html")
 }
 
 fn squash(s: &str) -> String {
@@ -55,7 +60,7 @@ fn squash(s: &str) -> String {
 /// The conversation a message belongs to: the first Message-ID in References (the message that
 /// started it), else what it replies to, else itself.
 fn thread_root(msg: &Message) -> Option<String> {
-    let first = |v: &HeaderValue| id_list(v).into_iter().map(|id| id.trim().to_string()).find(|id| !id.is_empty());
+    let first = |v: Option<TextList>| id_list(v).into_iter().map(|id| id.trim().to_string()).find(|id| !id.is_empty());
     first(msg.references())
         .or_else(|| first(msg.in_reply_to()))
         .or_else(|| msg.message_id().map(|id| id.trim().to_string()).filter(|id| !id.is_empty()))
@@ -63,11 +68,11 @@ fn thread_root(msg: &Message) -> Option<String> {
 
 /// The text of the calendar part, if the message has one.
 fn calendar_text(msg: &Message) -> Option<String> {
-    msg.parts.iter().find_map(|part| {
-        let mime = part_mime(part);
+    msg.parts().find_map(|part| {
+        let mime = part_mime(&part);
         let named_ics = part.attachment_name().map(|n| n.to_ascii_lowercase().ends_with(".ics")).unwrap_or(false);
         if mime == "text/calendar" || mime == "application/ics" || named_ics {
-            Some(String::from_utf8_lossy(part.contents()).into_owned())
+            Some(String::from_utf8_lossy(&part.decoded()).into_owned())
         } else {
             None
         }
@@ -87,7 +92,7 @@ static TAGS: std::sync::LazyLock<(regex::Regex, regex::Regex)> = std::sync::Lazy
 /// A line of text for the list. Mail that only has an HTML part is stripped by hand so that
 /// words from neighbouring blocks do not run together.
 fn preview(msg: &Message) -> String {
-    let has_plain = msg.text_body.first().and_then(|id| msg.parts.get(*id as usize)).map(|p| matches!(p.body, PartType::Text(_))).unwrap_or(false);
+    let has_plain = msg.text_body().next().map(|p| !is_html(&p)).unwrap_or(false);
     let text = if has_plain {
         msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default()
     } else {
@@ -162,7 +167,7 @@ fn parse(raw: &[u8]) -> Result<Message<'_>> {
     MessageParser::default().parse(raw).ok_or_else(|| Error::msg("This message could not be read."))
 }
 
-fn part_mime(part: &mail_parser::MessagePart) -> String {
+fn part_mime(part: &MessagePart) -> String {
     part.content_type()
         .map(|ct| match ct.subtype() {
             Some(st) => format!("{}/{}", ct.ctype(), st).to_ascii_lowercase(),
@@ -171,10 +176,10 @@ fn part_mime(part: &mail_parser::MessagePart) -> String {
         .unwrap_or_else(|| "application/octet-stream".into())
 }
 
-fn part_name(part: &mail_parser::MessagePart, index: usize) -> String {
+fn part_name(part: &MessagePart, index: usize) -> String {
     match part.attachment_name() {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
-        _ if matches!(part.body, PartType::Message(_)) => format!("message-{}.eml", index + 1),
+        _ if part.is_message() => format!("message-{}.eml", index + 1),
         _ => format!("attachment-{}", index + 1),
     }
 }
@@ -186,20 +191,16 @@ pub fn detail(raw: &[u8], folder: &str, uid: u32, opts: Options) -> Result<Messa
     let mut cid_images = HashMap::new();
     for part in msg.attachments() {
         if let Some(cid) = part.content_id() {
-            let mime = part_mime(part);
-            if mime.starts_with("image/") && part.contents().len() < 4 * 1024 * 1024 {
-                let data = base64::engine::general_purpose::STANDARD.encode(part.contents());
+            let mime = part_mime(&part);
+            let bytes = part.decoded();
+            if mime.starts_with("image/") && bytes.len() < 4 * 1024 * 1024 {
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 cid_images.insert(cid.trim_matches(['<', '>']).to_string(), format!("data:{mime};base64,{data}"));
             }
         }
     }
 
-    let real_html = msg
-        .html_body
-        .first()
-        .and_then(|id| msg.parts.get(*id as usize))
-        .map(|p| matches!(p.body, PartType::Html(_)))
-        .unwrap_or(false);
+    let real_html = msg.html_body().next().map(|p| is_html(&p)).unwrap_or(false);
 
     let text = msg.body_text(0).map(|t| t.into_owned()).unwrap_or_default();
     let source_html = if real_html {
@@ -219,7 +220,7 @@ pub fn detail(raw: &[u8], folder: &str, uid: u32, opts: Options) -> Result<Messa
                 None => true,
             }
         })
-        .map(|(index, part)| AttachmentInfo { index, name: part_name(part, index), mime: part_mime(part), size: part.contents().len() })
+        .map(|(index, part)| AttachmentInfo { index, name: part_name(&part, index), mime: part_mime(&part), size: part.decoded_len() })
         .collect();
 
     let mut references = id_list(msg.references());
@@ -229,6 +230,8 @@ pub fn detail(raw: &[u8], folder: &str, uid: u32, opts: Options) -> Result<Messa
 
     Ok(MessageDetail {
         account: String::new(),
+        images_proxied: false,
+        images_failed: 0,
         invite: calendar_text(&msg).and_then(|t| ics::parse(&t)),
         uid,
         folder: folder.to_string(),
@@ -247,8 +250,8 @@ pub fn detail(raw: &[u8], folder: &str, uid: u32, opts: Options) -> Result<Messa
         attachments,
         privacy,
         unsubscribe: unsubscribe::parse(
-            msg.header_raw("List-Unsubscribe"),
-            msg.header_raw("List-Unsubscribe-Post"),
+            header_text(&msg, "List-Unsubscribe").as_deref(),
+            header_text(&msg, "List-Unsubscribe-Post").as_deref(),
         ),
         images_loaded: opts.load_images,
     })
@@ -263,7 +266,7 @@ pub struct AttachmentData {
 pub fn attachment(raw: &[u8], index: usize) -> Result<AttachmentData> {
     let msg = parse(raw)?;
     let part = msg.attachments().nth(index).ok_or_else(|| Error::msg("That attachment is no longer in the message."))?;
-    Ok(AttachmentData { name: part_name(part, index), mime: part_mime(part), bytes: part.contents().to_vec() })
+    Ok(AttachmentData { name: part_name(&part, index), mime: part_mime(&part), bytes: part.decoded().into_owned() })
 }
 
 pub fn raw_headers(raw: &[u8]) -> String {

@@ -76,5 +76,6 @@ if (old) gh(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${old.id}`]);
 gh(["api", "-X", "POST", "-H", "Content-Type: application/json", `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets?name=latest.json`, "--input", "latest.json"]);
 
 // Publishing is what creates the v<version> tag and puts the release at /releases/latest.
-gh(["api", "-X", "PATCH", `repos/${repo}/releases/${releaseId}`, "-F", "draft=false", "-f", "make_latest=true"]);
+// The tag name is sent again on purpose: editing a draft without it can leave the release untagged.
+gh(["api", "-X", "PATCH", `repos/${repo}/releases/${releaseId}`, "-f", `tag_name=v${version}`, "-F", "draft=false", "-f", "make_latest=true"]);
 console.log(`Published v${version}.`);

@@ -46,6 +46,7 @@ Screenshots show sample mail.
 
 - Open-tracking pixels are stripped before a message is shown
 - Remote images stay hidden until you ask, with an allow list for senders you trust
+- Optional image proxy: pictures are fetched through your own HTTP or SOCKS5 proxy, so senders never see your IP address
 - Tracking tags (`utm_*`, `fbclid`, `gclid` and friends) are removed from links, and known redirect wrappers (Google, Outlook Safe Links, Proofpoint and others) are skipped
 - Before a link opens you see where it really goes. For click-tracking links you can look up the real destination first
 - One-click unsubscribe (RFC 8058), with mailto and web fallbacks
@@ -123,6 +124,7 @@ src-tauri/src/
     smtp.rs          building and sending mail
     ics.rs           calendar invitations and replies
     sanitize.rs      HTML clean-up, tracker and image blocking
+    remote_images.rs loading pictures through a proxy
     links.rs         link cleaner and redirect unwrapping
     trackers.rs      the lists the privacy features use
     store.rs         SQLite cache
@@ -143,6 +145,7 @@ The workflow needs one repository secret, `TAURI_SIGNING_PRIVATE_KEY`, holding t
 - Blocking a sender happens in Relay Inbox, not in your Proton account. Proton's own block list, filters and auto-reply are not reachable through Bridge.
 - Conversations are built from the mail Relay Inbox has downloaded: the folder you are in, Sent, your labels and the most recent part of All Mail. A very old message filed away long ago may be missing from a thread until that folder has been opened once.
 - Label chips appear once the label folders have been fetched, a few seconds after the first start.
+- The image proxy takes an HTTP or SOCKS5 address (Settings > Privacy). Relay Inbox does not contain a VPN client: if you use a VPN such as Proton VPN, run its app on the computer and pictures loaded directly go through it like everything else. A local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`) both work as proxies.
 - On Linux the tray icon needs `libayatana-appindicator3`. Without it Relay Inbox runs as a normal window.
 
 ## Not there yet

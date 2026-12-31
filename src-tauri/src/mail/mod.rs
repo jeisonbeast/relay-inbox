@@ -3,6 +3,7 @@ pub mod imap_client;
 pub mod links;
 pub mod model;
 pub mod parse;
+pub mod remote_images;
 pub mod sanitize;
 pub mod smtp;
 pub mod store;

@@ -133,6 +133,11 @@ pub struct MessageDetail {
     pub privacy: PrivacyReport,
     pub unsubscribe: Unsubscribe,
     pub images_loaded: bool,
+    /// Remote pictures were fetched through the user's proxy and are embedded in `html`, so
+    /// the window must not load anything from the network for this message.
+    pub images_proxied: bool,
+    /// Pictures the proxy could not fetch.
+    pub images_failed: u32,
     /// Present when the message carries a calendar invitation.
     pub invite: Option<Invite>,
 }

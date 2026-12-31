@@ -33,6 +33,7 @@ First release.
 ### Privacy
 - **Tracker blocking**: open-tracking pixels are removed before a message is displayed.
 - **Remote images** stay hidden until you ask, with an allow list for senders you trust.
+- **Image proxy**: load remote pictures through an HTTP or SOCKS5 proxy of your choice, so senders see the proxy's address instead of yours.
 - **Link cleaner**: tracking tags such as `utm_source` and `fbclid` are stripped and known redirect wrappers are skipped.
 - **Link check**: see where a link really goes before it opens, and look up the real destination behind click-tracking links.
 - **One-click unsubscribe** for newsletters that support it.
