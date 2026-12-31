@@ -15,7 +15,7 @@ function readVar(name: string) {
 }
 
 /**
- * Mail is rendered in a sandboxed frame with scripts switched off and its own strict content
+ * Mail is rendered in a sandboxed frame with its own strict content
  * policy, so nothing a sender writes can run code or reach into the app.
  */
 export function MailFrame({ html, themed, allowRemote, invert = false, onLink }: Props) {
@@ -32,7 +32,7 @@ export function MailFrame({ html, themed, allowRemote, invert = false, onLink }:
     const link = themed ? readVar("--accent") : "#0b57d0";
     const img = allowRemote ? "data: https:" : "data:";
     return `<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${img}; style-src 'unsafe-inline'; font-src data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src ${img}; style-src 'unsafe-inline'; font-src data:">
 <meta name="referrer" content="no-referrer">
 <style>
   html { background: ${bg}; }
@@ -91,5 +91,5 @@ export function MailFrame({ html, themed, allowRemote, invert = false, onLink }:
     };
   }, [doc]);
 
-  return <iframe ref={ref} className="mail-frame" title="Message" sandbox="allow-same-origin" srcDoc={doc} style={{ height }} />;
+  return <iframe ref={ref} className="mail-frame" title="Message" sandbox="allow-same-origin allow-scripts" srcDoc={doc} style={{ height }} />;
 }

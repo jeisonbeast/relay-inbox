@@ -1,7 +1,9 @@
 import { useState } from "react";
-import { Copy, ExternalLink, Link2, Radar, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Copy, ExternalLink, Link2, Radar, ShieldCheck, ShieldEllipsis, TriangleAlert } from "lucide-react";
 import { api, errorText } from "../api";
 import { useMail } from "../store";
+import { linksUseProxy, openLink } from "../lib/links";
+import { isTauri } from "../api";
 import { Modal } from "./ui";
 
 /** Shown before a link from a message opens: where it really goes and what was stripped from it. */
@@ -16,9 +18,15 @@ export function LinkDialog() {
 
   const close = () => setReport(null);
 
-  const open = async () => {
+  const proxy = useMail.getState().settings.imageProxy.trim();
+  const canProxy = isTauri && !!proxy && /^https?:/i.test(report.cleaned);
+  const proxyFirst = canProxy && linksUseProxy();
+  const changed = report.original !== report.cleaned;
+
+  const open = async (how: "browser" | "proxy") => {
     try {
-      await api.openExternal(report.cleaned);
+      if (how === "proxy") await openLink(report.cleaned, true);
+      else await api.openExternal(report.cleaned);
       if (dontAsk) updateSettings({ confirmLinks: false });
       close();
     } catch (e) {
@@ -52,20 +60,34 @@ export function LinkDialog() {
     <Modal
       title="Open this link?"
       onClose={close}
-      width={520}
+      width={changed ? 600 : 520}
       footer={
         <>
           <button type="button" className="btn ghost" onClick={() => void copy()}><Copy size={14} />Copy link</button>
           <div className="spacer" />
           <button type="button" className="btn" onClick={close}>Cancel</button>
-          <button type="button" className="btn primary" onClick={() => void open()} data-autofocus><ExternalLink size={14} />Open in browser</button>
+          {canProxy && !proxyFirst && <button type="button" className="btn" onClick={() => void open("proxy")}><ShieldEllipsis size={14} />Open through proxy</button>}
+          {proxyFirst && <button type="button" className="btn" onClick={() => void open("browser")}><ExternalLink size={14} />Open in browser</button>}
+          {proxyFirst
+            ? <button type="button" className="btn primary" onClick={() => void open("proxy")} data-autofocus><ShieldEllipsis size={14} />Open through proxy</button>
+            : <button type="button" className="btn primary" onClick={() => void open("browser")} data-autofocus><ExternalLink size={14} />Open in browser</button>}
         </>
       }
     >
+      {changed && <p className="link-caption">Opens</p>}
       <div className="link-url">
         <Link2 size={15} />
         <p>{before}<strong>{report.host}</strong>{after}</p>
       </div>
+      {changed && (
+        <>
+          <p className="link-caption">As written in the message</p>
+          <div className="link-url is-original">
+            <Link2 size={15} />
+            <p>{report.original}</p>
+          </div>
+        </>
+      )}
 
       {report.warning && <div className="callout warn"><TriangleAlert size={15} /><span>{report.warning}</span></div>}
 

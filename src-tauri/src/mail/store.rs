@@ -136,6 +136,11 @@ impl Store {
         if !has_thread {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT '';")?;
         }
+        // Databases created before 0.3.0 predate scheduled sending.
+        let has_due: bool = conn.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'not_before'")?.exists([])?;
+        if !has_due {
+            conn.execute_batch("ALTER TABLE outbox ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0;")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_by_thread ON messages (account, thread_id);
              CREATE INDEX IF NOT EXISTS messages_by_mid ON messages (account, message_id);",
@@ -301,14 +306,28 @@ impl Store {
 
     /// Message-ID -> the labels that message carries, from the cached label folders.
     fn label_map(conn: &Connection, account: &str) -> Result<HashMap<String, Vec<String>>> {
-        let mut stmt = conn.prepare("SELECT message_id, folder FROM messages WHERE account = ?1 AND folder LIKE 'Labels/%' AND message_id != ''")?;
-        let rows = stmt.query_map(params![account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let named = Self::label_folders(conn, account);
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
-        for (mid, folder) in rows.filter_map(|r| r.ok()) {
-            let name = super::imap_client::decode_name(&folder)["Labels/".len()..].to_string();
-            let entry = map.entry(mid).or_default();
-            if !entry.contains(&name) {
-                entry.push(name);
+        if named.is_empty() {
+            let mut stmt = conn.prepare("SELECT message_id, folder FROM messages WHERE account = ?1 AND folder LIKE 'Labels/%' AND message_id != ''")?;
+            let rows = stmt.query_map(params![account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for (mid, folder) in rows.filter_map(|r| r.ok()) {
+                let name = super::imap_client::decode_name(&folder)["Labels/".len()..].to_string();
+                let entry = map.entry(mid).or_default();
+                if !entry.contains(&name) {
+                    entry.push(name);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare("SELECT message_id FROM messages WHERE account = ?1 AND folder = ?2 AND message_id != ''")?;
+            for (path, name) in named {
+                let rows = stmt.query_map(params![account, path], |r| r.get::<_, String>(0))?;
+                for mid in rows.filter_map(|r| r.ok()) {
+                    let entry = map.entry(mid).or_default();
+                    if !entry.contains(&name) {
+                        entry.push(name.clone());
+                    }
+                }
             }
         }
         for names in map.values_mut() {
@@ -490,15 +509,34 @@ impl Store {
     // ---- outbox: changes made while Bridge was unreachable ----
 
     pub fn outbox_push(&self, account: &str, payload: &str) -> Result<()> {
+        self.outbox_push_at(account, payload, 0)
+    }
+
+    /// `not_before` is zero for a change that should go through as soon as possible, or the
+    /// time (seconds since 1970) a scheduled message is due.
+    pub fn outbox_push_at(&self, account: &str, payload: &str, not_before: i64) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
-        self.conn.lock().execute("INSERT INTO outbox (account, payload, created) VALUES (?1, ?2, ?3)", params![account, payload, now])?;
+        self.conn.lock().execute(
+            "INSERT INTO outbox (account, payload, created, not_before) VALUES (?1, ?2, ?3, ?4)",
+            params![account, payload, now, not_before],
+        )?;
         Ok(())
     }
 
+    /// Everything that is due now, oldest first. Scheduled messages stay out until their time.
     pub fn outbox(&self, account: &str) -> Result<Vec<(i64, String)>> {
+        let now = chrono::Utc::now().timestamp();
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, payload FROM outbox WHERE account = ?1 ORDER BY id")?;
-        let rows = stmt.query_map(params![account], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut stmt = conn.prepare("SELECT id, payload FROM outbox WHERE account = ?1 AND not_before <= ?2 ORDER BY id")?;
+        let rows = stmt.query_map(params![account, now], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Messages waiting for their send time: (id, account, due, payload).
+    pub fn scheduled(&self) -> Result<Vec<(i64, String, i64, String)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT id, account, not_before, payload FROM outbox WHERE not_before > 0 ORDER BY not_before, id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -507,8 +545,24 @@ impl Store {
         Ok(())
     }
 
+    /// Changes held back because the server could not be reached. Scheduled mail is not counted.
     pub fn outbox_count(&self) -> Result<u32> {
-        Ok(self.conn.lock().query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?)
+        Ok(self.conn.lock().query_row("SELECT COUNT(*) FROM outbox WHERE not_before = 0", [], |r| r.get(0))?)
+    }
+
+    // ---- label folders on servers that do not use Bridge's Labels/ prefix ----
+
+    /// Gmail's labels are ordinary mailboxes, so which ones count as labels has to be written
+    /// down: (path, shown name).
+    pub fn set_label_folders(&self, account: &str, folders: &[(String, String)]) -> Result<()> {
+        self.set_setting(&format!("labelfolders:{account}"), &serde_json::to_string(folders).unwrap_or_default())
+    }
+
+    fn label_folders(conn: &Connection, account: &str) -> Vec<(String, String)> {
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![format!("labelfolders:{account}")], |r| r.get::<_, String>(0))
+            .ok()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
     }
 
     // ---- privacy stats ----
@@ -586,6 +640,34 @@ mod tests {
         s.upsert("a", &[msg("INBOX", 1, "100% done", 1), msg("INBOX", 2, "nothing", 2)]).unwrap();
         assert_eq!(s.search("a", None, "100%", 10).unwrap().len(), 1);
         assert_eq!(s.suggest("a", "sam", 5).unwrap()[0].email, "sam@example.com");
+    }
+
+    #[test]
+    fn gmail_labels_come_from_the_named_folders() {
+        let s = Store::in_memory();
+        s.set_label_folders("a", &[("Clients".into(), "Clients".into()), ("Work/Taxes".into(), "Work/Taxes".into())]).unwrap();
+        let mut in_label = msg("Clients", 9, "hello", 5);
+        in_label.message_id = "<1@x>".into();
+        let mut elsewhere = msg("[Gmail]/All Mail", 30, "hello", 5);
+        elsewhere.message_id = "<1@x>".into();
+        s.upsert("a", &[msg("INBOX", 1, "hello", 5), msg("INBOX", 2, "other", 6), in_label, elsewhere]).unwrap();
+        let list = s.list("a", "INBOX", 10).unwrap();
+        assert_eq!(list.iter().find(|m| m.uid == 1).unwrap().labels, vec!["Clients"], "a copy in All Mail is not a label");
+        assert!(list.iter().find(|m| m.uid == 2).unwrap().labels.is_empty());
+    }
+
+    #[test]
+    fn scheduled_mail_waits_for_its_time() {
+        let s = Store::in_memory();
+        let now = chrono::Utc::now().timestamp();
+        s.outbox_push("a", "now").unwrap();
+        s.outbox_push_at("a", "later", now + 3600).unwrap();
+        s.outbox_push_at("a", "due", now - 5).unwrap();
+        let due: Vec<String> = s.outbox("a").unwrap().into_iter().map(|r| r.1).collect();
+        assert_eq!(due, vec!["now", "due"]);
+        assert_eq!(s.outbox_count().unwrap(), 1, "only the offline change counts as pending");
+        let waiting: Vec<String> = s.scheduled().unwrap().into_iter().map(|r| r.3).collect();
+        assert_eq!(waiting, vec!["due", "later"], "ordered by send time");
     }
 
     #[test]

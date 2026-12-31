@@ -1143,3 +1143,35 @@ body.is-dragging-mail .mail-frame { pointer-events: none; }
 .proxy-row { display: flex; gap: 8px; margin: 10px 0 8px; }
 .proxy-row .field { flex: 1; font-family: var(--mono); font-size: 12.5px; }
 .settings-page .form-ok, .settings-page .form-error { margin-bottom: 6px; }
+
+/* ---------- when dialog (snooze, send later) ---------- */
+.when-list { display: grid; gap: 2px; margin: -4px -6px 12px; }
+.when-list button { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 9px 10px; border-radius: 8px; text-align: left; font-size: 13.5px; }
+.when-list button:hover { background: var(--hover, rgba(127, 127, 127, 0.12)); }
+.when-list small { color: var(--faint); font-size: 12px; }
+.when-custom { display: flex; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.when-custom .field { flex: 1; min-width: 0; }
+.when-note { margin-top: 12px; font-size: 12px; line-height: 1.5; color: var(--faint); }
+
+/* ---------- rules, auto-reply, waiting lists ---------- */
+.rule-list li { display: flex; align-items: center; gap: 10px; }
+.rule-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.rule-text strong { font-weight: 600; font-size: 13px; }
+.rule-text small { color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.row-actions { display: flex; gap: 8px; margin-top: 12px; }
+.rule-editor, .away { display: grid; gap: 14px; }
+.rule-editor label > span, .away label > span, .rule-part > span { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 550; color: var(--muted); margin-bottom: 6px; }
+.rule-part { display: grid; gap: 8px; padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); }
+.rule-part > span { margin-bottom: 0; }
+.rule-row { display: grid; grid-template-columns: 1fr 1.1fr 1.6fr auto; gap: 8px; align-items: center; }
+.rule-part .inline-btn { justify-self: start; }
+.away-days { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.away .away-days > span { margin: 0; font-weight: 400; color: var(--text); }
+.away-days .field { width: 68px; }
+.wg-text { margin-top: 8px; font: 11.5px/1.5 var(--font-mono, ui-monospace, Menlo, Consolas, monospace); resize: vertical; }
+.vpn-help .segmented { margin-top: 10px; }
+
+/* ---------- link check: both addresses ---------- */
+.link-caption { font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); margin: 10px 0 4px; }
+.link-caption:first-child { margin-top: 0; }
+.link-url.is-original p { color: var(--muted); font-size: 12px; max-height: 7.5em; overflow-y: auto; user-select: text; }

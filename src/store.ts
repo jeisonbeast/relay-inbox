@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { api, errorText } from "./api";
 import { defaultSettings } from "./types";
-import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, Settings } from "./types";
+import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, ScheduledMessage, Settings } from "./types";
 import { plural } from "./lib/format";
+import { whenLabel } from "./lib/when";
 import { ALL_INBOXES, conversations, folderByKind, groupByFolder, rowKey } from "./lib/threads";
 import type { Conversation, Row } from "./lib/threads";
 
@@ -104,6 +105,13 @@ interface State {
   compose: (d: Partial<Draft>) => void;
   closeComposer: () => void;
   deliver: (draft: Draft, outgoing: Outgoing) => void;
+  /** Hold the message and send it at `at` (seconds since 1970). */
+  deliverLater: (draft: Draft, outgoing: Outgoing, at: number) => Promise<void>;
+  /** Hide messages until `until`, then bring them back to the inbox as unread. */
+  snooze: (rows: Row[], until: number) => Promise<void>;
+  /** Messages waiting for their send time. */
+  scheduled: ScheduledMessage[];
+  refreshScheduled: () => Promise<void>;
   refreshPending: () => Promise<void>;
 
   toast: (text: string, kind?: Toast["kind"], extra?: { action?: Toast["action"]; busy?: boolean; ttl?: number }) => number;
@@ -252,6 +260,7 @@ export const useMail = create<State>((set, get) => {
     syncing: false,
     offline: null,
     pending: 0,
+    scheduled: [],
     selected: [],
     openKey: null,
     thread: [],
@@ -741,6 +750,58 @@ export const useMail = create<State>((set, get) => {
         get().dismissToast(pending);
         if (!cancelled) void go();
       }, wait);
+    },
+
+    async deliverLater(draft, outgoing, at) {
+      const drafts = folderByKind(get().foldersBy[draft.accountId], "drafts");
+      const fromDrafts = draft.draftUid !== undefined && drafts ? { folder: drafts.path, uid: draft.draftUid } : undefined;
+      set({ draft: null });
+      try {
+        await api.sendLater(draft.accountId, outgoing, at, draft.repliedTo, fromDrafts);
+        get().toast(`Scheduled for ${whenLabel(at)}`, "ok");
+        void get().refreshScheduled();
+        void get().refreshFolders(draft.accountId);
+      } catch (e) {
+        fail(e);
+        set({ draft: { ...draft, key: ++draftKey } });
+      }
+    },
+
+    async snooze(rows, until) {
+      const usable = rows.filter((r) => r.messageId);
+      if (!usable.length) return fail("This message has no ID to find it by later, so it cannot be snoozed.");
+      const accounts = [...new Set(usable.map((r) => r.account))];
+      const added: Settings["snoozed"] = [];
+      for (const account of accounts) {
+        const mine = usable.filter((r) => r.account === account);
+        try {
+          const isSnoozed = (f: Folder) => (f.kind === "folder" || f.kind === "label") && f.name === "Snoozed";
+          let folder = get().foldersBy[account]?.find(isSnoozed);
+          if (!folder) {
+            const path = await api.createFolder(account, "folder", "Snoozed");
+            if (!path) throw new Error("The Snoozed folder could not be created.");
+            await get().refreshFolders(account);
+            folder = get().foldersBy[account]?.find((f) => f.path === path) ?? { path, name: "Snoozed", kind: "folder", total: 0, unread: 0 };
+          }
+          const dest = folder;
+          await get().moveRows(mine.filter((r) => r.folder !== dest.path), { path: dest.path, name: dest.name }, `Snoozed until ${whenLabel(until)}`);
+          for (const r of mine) added.push({ account, messageId: r.messageId, subject: r.subject, folder: dest.path, until });
+        } catch (e) {
+          fail(e);
+        }
+      }
+      if (added.length) {
+        const kept = get().settings.snoozed.filter((x) => !added.some((a) => a.account === x.account && a.messageId === x.messageId));
+        get().updateSettings({ snoozed: [...kept, ...added] });
+      }
+    },
+
+    async refreshScheduled() {
+      try {
+        set({ scheduled: await api.scheduled() });
+      } catch {
+        // Not worth surfacing.
+      }
     },
 
     async refreshPending() {

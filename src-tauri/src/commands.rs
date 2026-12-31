@@ -60,7 +60,7 @@ fn apply_remote(s: &AppState, account: &str, p: &Pending) -> Result<()> {
             if !acc.files_sent_itself() {
                 let bytes = message.formatted();
                 let _ = s.with_session(account, Lane::Ui, |sess| {
-                    match imapc::list_folders(sess, false)?.into_iter().find(|f| f.kind == "sent") {
+                    match imapc::list_folders(sess, acc.layout())?.into_iter().find(|f| f.kind == "sent") {
                         Some(sent) => imapc::append(sess, &sent.path, &bytes, false),
                         None => Ok(()),
                     }
@@ -94,7 +94,7 @@ fn rescue_to_drafts(s: &AppState, account: &str, outgoing: &Outgoing) -> Result<
     let files = collect_files(s, account, &outgoing.attachments)?;
     let bytes = smtp::build(&acc, outgoing, files, true)?.formatted();
     s.with_session(account, Lane::Ui, |sess| {
-        let drafts = imapc::list_folders(sess, acc.is_bridge())?
+        let drafts = imapc::list_folders(sess, acc.layout())?
             .into_iter()
             .find(|f| f.kind == "drafts")
             .ok_or_else(|| Error::msg("This account has no Drafts folder."))?;
@@ -274,8 +274,14 @@ pub async fn account_delete(state: St<'_>, account: String) -> Result<()> {
 pub async fn folders(state: St<'_>, account: String) -> Result<Vec<Folder>> {
     let s = state.inner().clone();
     blocking(move || {
-        let bridge = s.account(&account)?.is_bridge();
-        s.with_session(&account, Lane::Background, |sess| imapc::list_folders(sess, bridge))
+        let layout = s.account(&account)?.layout();
+        let folders = s.with_session(&account, Lane::Background, |sess| imapc::list_folders(sess, layout))?;
+        if layout == crate::mail::model::Layout::Gmail {
+            // Label chips are worked out from these, since Gmail's labels have no common prefix.
+            let labels: Vec<(String, String)> = folders.iter().filter(|f| f.kind == "label").map(|f| (f.path.clone(), f.name.clone())).collect();
+            let _ = s.store.set_label_folders(&account, &labels);
+        }
+        Ok(folders)
     })
     .await
 }
@@ -648,6 +654,134 @@ pub struct FlushResult {
 pub async fn outbox_flush(state: St<'_>, account: String) -> Result<FlushResult> {
     let s = state.inner().clone();
     blocking(move || flush(&s, &account).map(|(done, rejected)| FlushResult { done, rejected })).await
+}
+
+// ---------- send later ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scheduled {
+    id: i64,
+    account: String,
+    /// Seconds since 1970.
+    at: i64,
+    subject: String,
+    to: Vec<String>,
+}
+
+/// Hold the message until `at` (seconds since 1970). It goes out the next time the app looks
+/// at the queue after that moment, so the app has to be running.
+#[tauri::command]
+pub async fn send_later(state: St<'_>, account: String, outgoing: Outgoing, replied_to: Option<MessageRef>, draft: Option<MessageRef>, at: i64) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let acc = s.account(&account)?;
+        if at <= chrono::Utc::now().timestamp() {
+            return Err(Error::msg("Pick a time that has not passed yet."));
+        }
+        // Catch a bad address or a missing attachment now, not at three in the morning.
+        let files = collect_files(&s, &account, &outgoing.attachments)?;
+        smtp::build(&acc, &outgoing, files, false)?;
+        let pending = Pending::Send { outgoing: Box::new(outgoing), replied_to, draft: None };
+        s.store.outbox_push_at(&account, &serde_json::to_string(&pending).map_err(|e| Error::msg(e.to_string()))?, at)?;
+        // The scheduled copy is now the only one, or the draft could be sent a second time by hand.
+        if let Some(d) = draft {
+            let _ = s.with_session(&account, Lane::Ui, |sess| imapc::delete_messages(sess, &d.folder, &[d.uid]));
+            let _ = s.store.remove(&account, &d.folder, &[d.uid]);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn scheduled_list(state: St<'_>) -> Result<Vec<Scheduled>> {
+    let s = state.inner().clone();
+    blocking(move || {
+        Ok(s.store
+            .scheduled()?
+            .into_iter()
+            .filter_map(|(id, account, at, payload)| match serde_json::from_str::<Pending>(&payload).ok()? {
+                Pending::Send { outgoing, .. } => Some(Scheduled { id, account, at, subject: outgoing.subject.clone(), to: outgoing.to.clone() }),
+                _ => None,
+            })
+            .collect())
+    })
+    .await
+}
+
+/// Take a scheduled message back. It is put in Drafts so nothing typed is lost.
+#[tauri::command]
+pub async fn scheduled_cancel(state: St<'_>, id: i64) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let Some((_, account, _, payload)) = s.store.scheduled()?.into_iter().find(|row| row.0 == id) else {
+            return Err(Error::msg("That message has already been sent."));
+        };
+        if let Ok(Pending::Send { outgoing, .. }) = serde_json::from_str::<Pending>(&payload) {
+            rescue_to_drafts(&s, &account, &outgoing)?;
+        }
+        s.store.outbox_remove(id)
+    })
+    .await
+}
+
+// ---------- snooze ----------
+
+/// Bring snoozed messages back to the inbox as unread. Returns how many were found.
+#[tauri::command]
+pub async fn wake_snoozed(state: St<'_>, account: String, from: String, message_ids: Vec<String>) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || s.with_session(&account, Lane::Ui, |sess| imapc::wake(sess, &from, "INBOX", &message_ids))).await
+}
+
+// ---------- auto-reply ----------
+
+/// Answer new mail with the away message. Skips machines, lists and anyone already answered
+/// within `days`. Returns how many replies went out.
+#[tauri::command]
+pub async fn auto_reply(state: St<'_>, account: String, folder: String, uids: Vec<u32>, subject: String, body: String, days: u32) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || auto_reply_now(&s, &account, &folder, &uids, &subject, &body, days)).await
+}
+
+fn auto_reply_now(s: &AppState, account: &str, folder: &str, uids: &[u32], subject: &str, body: &str, days: u32) -> Result<u32> {
+    let acc = s.account(account)?;
+    let own: Vec<String> = acc.addresses.iter().map(|a| a.to_lowercase()).collect();
+    let headers = s.with_session(account, Lane::Aux, |sess| imapc::fetch_headers(sess, folder, uids))?;
+
+    let key = format!("autoreplied:{account}");
+    let mut answered: std::collections::HashMap<String, i64> = s.store.setting(&key)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    let window = i64::from(days.max(1)) * 86_400;
+    answered.retain(|_, when| now - *when < window);
+
+    let mut sent = 0;
+    for (_, header) in headers {
+        let Some(target) = crate::mail::autoreply::target(&header, &own) else { continue };
+        if answered.contains_key(&target.to) {
+            continue;
+        }
+        let subject = if subject.trim().is_empty() { format!("Automatic reply: {}", target.subject) } else { subject.trim().to_string() };
+        let escaped = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>");
+        let outgoing = Outgoing {
+            from: String::new(), to: vec![target.to.clone()], cc: vec![], bcc: vec![], subject, html: escaped, text: body.to_string(),
+            in_reply_to: (!target.message_id.is_empty()).then(|| target.message_id.clone()),
+            references: if target.message_id.is_empty() { vec![] } else { vec![target.message_id.clone()] },
+            attachments: vec![],
+        };
+        let Ok(mut message) = smtp::build(&acc, &outgoing, vec![], false) else { continue };
+        smtp::mark_automatic(&mut message);
+        // Remember the sender before sending: a failed send must not turn into a retry storm.
+        answered.insert(target.to.clone(), now);
+        s.store.set_setting(&key, &serde_json::to_string(&answered).unwrap_or_default())?;
+        match smtp::send(&acc, &s.password(account)?, &message) {
+            Ok(()) => sent += 1,
+            Err(Error::BridgeOffline) => return Err(Error::BridgeOffline),
+            Err(_) => {}
+        }
+    }
+    Ok(sent)
 }
 
 // ---------- composing ----------
@@ -1046,7 +1180,7 @@ mod tests {
         };
         s.store.save_account(&account).unwrap();
         let sent_count = |s: &AppState| {
-            s.with_session("o", Lane::Ui, |sess| Ok(imapc::list_folders(sess, false)?.into_iter().find(|f| f.kind == "sent").map(|f| f.total).unwrap_or(0))).unwrap()
+            s.with_session("o", Lane::Ui, |sess| Ok(imapc::list_folders(sess, crate::mail::model::Layout::Plain)?.into_iter().find(|f| f.kind == "sent").map(|f| f.total).unwrap_or(0))).unwrap()
         };
         let stamp = chrono::Utc::now().timestamp();
         let outgoing = Outgoing {
@@ -1065,6 +1199,97 @@ mod tests {
         s.store.save_account(&account).unwrap();
         run_or_queue(&s, "o", Pending::Send { outgoing: Box::new(outgoing), replied_to: None, draft: None }).unwrap();
         assert_eq!(sent_count(&s), before + 1);
+    }
+
+    /// Needs the SMTP test server. Covers send later, snooze and the auto-reply end to end.
+    #[test]
+    #[ignore]
+    fn live_later_snooze_and_auto_reply() {
+        let (Ok(user), Ok(_), Ok(_)) = (std::env::var("RELAYINBOX_TEST_USER"), std::env::var("RELAYINBOX_TEST_PASS"), std::env::var("RELAYINBOX_TEST_SMTP")) else {
+            return eprintln!("RELAYINBOX_TEST_SMTP not set, skipping");
+        };
+        let s = AppState::new(crate::mail::store::Store::in_memory());
+        let account = Account {
+            id: "l".into(), name: "L".into(), display_name: "Lee Tester".into(), username: user.clone(), host: "127.0.0.1".into(),
+            imap_port: 1143, smtp_port: 1025, security: "starttls".into(), addresses: vec![user.clone()], signature: String::new(), signatures: Default::default(),
+            provider: "gmail".into(), smtp_host: String::new(), smtp_security: String::new(),
+        };
+        s.store.save_account(&account).unwrap();
+        let stamp = chrono::Utc::now().timestamp();
+        let sink = || std::fs::read_dir("/tmp/smtp-sink").map(|d| d.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "eml")).count()).unwrap_or(0);
+
+        // --- send later: held until due, then sent by the ordinary queue run
+        let outgoing = Outgoing {
+            from: user.clone(), to: vec!["later@example.org".into()], cc: vec![], bcc: vec![], subject: format!("Later {stamp}"),
+            html: "<p>Later</p>".into(), text: "Later".into(), in_reply_to: None, references: vec![], attachments: vec![],
+        };
+        let payload = serde_json::to_string(&Pending::Send { outgoing: Box::new(outgoing), replied_to: None, draft: None }).unwrap();
+        let before = sink();
+        s.store.outbox_push_at("l", &payload, stamp + 3600).unwrap();
+        assert_eq!(flush(&s, "l").unwrap(), (0, 0), "not due yet, so nothing is sent");
+        assert_eq!(sink(), before);
+        assert_eq!(s.store.outbox_count().unwrap(), 0, "scheduled mail is not an offline change");
+        assert_eq!(s.store.scheduled().unwrap().len(), 1);
+        let id = s.store.scheduled().unwrap()[0].0;
+        s.store.outbox_remove(id).unwrap();
+        s.store.outbox_push_at("l", &payload, stamp - 1).unwrap();
+        assert_eq!(flush(&s, "l").unwrap(), (1, 0), "due now");
+        assert_eq!(sink(), before + 1);
+        assert!(s.store.scheduled().unwrap().is_empty());
+
+        // --- snooze: out of the inbox, then back as unread
+        let mid = format!("snooze{stamp}@selftest");
+        let raw = format!("From: Dana <dana@client.example>\r\nTo: {user}\r\nSubject: Snooze me {stamp}\r\nMessage-ID: <{mid}>\r\n\r\nhi\r\n");
+        let snoozed = imapc::encode_name(&format!("Snoozed {stamp}"));
+        let uid = s
+            .with_session("l", Lane::Ui, |sess| {
+                imapc::create_mailbox(sess, &snoozed)?;
+                sess.append("INBOX", raw.as_bytes()).finish()?;
+                let uid = imapc::uids_by_message_id(sess, "INBOX", &mid)?[0];
+                imapc::store_flag(sess, "INBOX", &[uid], "seen", true)?;
+                imapc::move_messages(sess, "INBOX", &[uid], &snoozed)?;
+                Ok(uid)
+            })
+            .unwrap();
+        let (moved, back) = s
+            .with_session("l", Lane::Ui, |sess| {
+                let moved = imapc::wake(sess, &snoozed, "INBOX", std::slice::from_ref(&mid))?;
+                Ok((moved, imapc::uids_by_message_id(sess, "INBOX", &mid)?))
+            })
+            .unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(back.len(), 1);
+        assert_ne!(back[0], uid, "it is a new arrival in the inbox");
+        s.with_session("l", Lane::Ui, |sess| imapc::sync_folder(sess, &s.store, "l", "INBOX", 50)).unwrap();
+        assert!(!s.store.by_uids("l", "INBOX", &back).unwrap()[0].seen, "woken mail is unread again");
+
+        // --- auto-reply: a person gets one answer, a newsletter gets none
+        let list_mid = format!("news{stamp}@selftest");
+        let news = format!("From: News <hello@shop.example>\r\nTo: {user}\r\nSubject: Sale\r\nMessage-ID: <{list_mid}>\r\nList-Unsubscribe: <https://shop.example/u>\r\n\r\nbuy\r\n");
+        let news_uid = s
+            .with_session("l", Lane::Ui, |sess| {
+                sess.append("INBOX", news.as_bytes()).finish()?;
+                Ok(imapc::uids_by_message_id(sess, "INBOX", &list_mid)?[0])
+            })
+            .unwrap();
+        let before = sink();
+        let uids = [back[0], news_uid];
+        assert_eq!(auto_reply_now(&s, "l", "INBOX", &uids, "", "Back on Monday.\nLee", 4).unwrap(), 1);
+        assert_eq!(sink(), before + 1);
+        assert_eq!(auto_reply_now(&s, "l", "INBOX", &uids, "", "Back on Monday.", 4).unwrap(), 0, "the same person is not answered twice");
+        assert_eq!(sink(), before + 1);
+        let newest = std::fs::read_dir("/tmp/smtp-sink").unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "eml")).max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).unwrap();
+        let reply = std::fs::read_to_string(newest).unwrap();
+        assert!(reply.contains("Auto-Submitted: auto-replied"), "{reply}");
+        assert!(reply.contains("To: dana@client.example"));
+        assert!(reply.contains(&format!("In-Reply-To: <{mid}>")));
+        assert!(reply.contains(&format!("Subject: Automatic reply: Snooze me {stamp}")));
+
+        s.with_session("l", Lane::Ui, |sess| {
+            imapc::delete_messages(sess, "INBOX", &uids)?;
+            imapc::delete_mailbox(sess, &snoozed)
+        })
+        .unwrap();
     }
 
     #[test]

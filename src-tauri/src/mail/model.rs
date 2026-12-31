@@ -35,6 +35,17 @@ pub struct Account {
     pub smtp_security: String,
 }
 
+/// How a server arranges people's own mailboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Proton through Bridge: Folders/x and Labels/x.
+    Bridge,
+    /// Every mailbox outside the system ones is a label, and a message can sit in several.
+    Gmail,
+    /// Every mailbox outside the system ones is a folder.
+    Plain,
+}
+
 impl Account {
     /// Proton through Bridge: mail lives under Folders/ and Labels/, and Bridge files sent
     /// mail by itself.
@@ -48,6 +59,16 @@ impl Account {
 
     pub fn smtp_security(&self) -> &str {
         if self.smtp_security.is_empty() { &self.security } else { &self.smtp_security }
+    }
+
+    pub fn layout(&self) -> Layout {
+        if self.is_bridge() {
+            Layout::Bridge
+        } else if self.provider == "gmail" {
+            Layout::Gmail
+        } else {
+            Layout::Plain
+        }
     }
 
     /// Gmail and Bridge put what you send into Sent themselves. Everyone else expects the
@@ -130,6 +151,8 @@ pub struct PrivacyReport {
     pub cleaned_links: u32,
     /// Links that go through a click-tracking service we cannot unwrap offline.
     pub tracked_links: u32,
+    /// Cleaned link -> the link as the sender wrote it, so the link check can show both.
+    pub originals: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]

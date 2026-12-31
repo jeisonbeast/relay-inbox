@@ -161,6 +161,7 @@ pub fn sanitize_html(html: &str, cid_images: &HashMap<String, String>, opts: Opt
                     }
                     if report.cleaned != report.original {
                         st.report.cleaned_links += 1;
+                        st.report.originals.entry(report.cleaned.clone()).or_insert_with(|| report.original.clone());
                     }
                     Some(Cow::Owned(report.cleaned))
                 }
@@ -249,6 +250,7 @@ mod tests {
         let (out, r) = run(r#"<a href="https://example.com/p?utm_source=x&amp;id=1">go</a>"#, false);
         assert!(out.contains("https://example.com/p?id=1"));
         assert_eq!(r.cleaned_links, 1);
+        assert_eq!(r.originals.get("https://example.com/p?id=1").map(String::as_str), Some("https://example.com/p?utm_source=x&id=1"));
         assert!(out.contains("noopener"));
     }
 

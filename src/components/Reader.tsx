@@ -18,6 +18,9 @@ import { Avatar, IconButton, Menu, Modal } from "./ui";
 import type { MenuItem } from "./ui";
 import { LabelChip } from "./MessageList";
 import { MailFrame } from "./MailFrame";
+import { openLink } from "../lib/links";
+import { WhenDialog } from "./WhenDialog";
+import { AlarmClock } from "lucide-react";
 
 function People({ label, list }: { label: string; list: Contact[] }) {
   if (!list.length) return null;
@@ -207,13 +210,13 @@ function UnsubscribeButton({ detail }: { detail: MessageDetail }) {
     try {
       if (u.oneClick) await api.unsubscribeOneClick(u.oneClick);
       else if (u.mailto) await api.unsubscribeMailto(account.id, account.addresses[0], u.mailto);
-      else if (u.link) await api.openExternal(u.link);
+      else if (u.link) await openLink(u.link);
       toast(u.oneClick || u.mailto ? "Unsubscribe request sent" : "Unsubscribe page opened", "ok");
       setConfirm(false);
     } catch (e) {
       // Fall back to the web page when the automatic route fails.
       if (u.link && (u.oneClick || u.mailto)) {
-        await api.openExternal(u.link).catch(() => {});
+        await openLink(u.link).catch(() => {});
         toast("The automatic request failed, so the unsubscribe page was opened instead.", "info");
         setConfirm(false);
       } else toast(errorText(e), "error");
@@ -396,9 +399,10 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
       return;
     }
     try {
-      const report = await api.inspectLink(href);
+      // The message shows cleaned links; look up what the sender wrote so the check can show both.
+      const report = await api.inspectLink(detail?.privacy.originals?.[href] ?? href);
       if (s.settings.confirmLinks || report.tracked || report.warning) s.setLinkPrompt(report);
-      else await api.openExternal(report.cleaned);
+      else await openLink(report.cleaned);
     } catch (e) {
       s.toast(errorText(e), "error");
     }
@@ -642,6 +646,7 @@ export function Reader({ standalone = false }: { standalone?: boolean }) {
         <span className="bar-sep" />
         {here?.kind !== "archive" && !isDraft && <IconButton label="Archive" hint="E" onClick={() => void s.archive(acts)}><Archive size={17} /></IconButton>}
         <IconButton label={here?.kind === "label" ? "Remove this label" : here?.kind === "trash" || here?.kind === "spam" ? "Delete permanently" : "Delete"} hint="Del" onClick={() => void s.trash(acts)}><Trash2 size={17} /></IconButton>
+        {!isDraft && here?.name !== "Snoozed" && <SnoozeButton rows={acts} />}
         <Menu
           searchable={moveTargets.length > 8}
           trigger={(open, toggle) => <IconButton label="Move to" active={open} onClick={toggle}><FolderInput size={17} /></IconButton>}
@@ -705,5 +710,28 @@ export function Reader({ standalone = false }: { standalone?: boolean }) {
         </div>
       </div>
     </section>
+  );
+}
+
+/** Hide a conversation until later. It returns to the inbox as unread at the chosen time. */
+function SnoozeButton({ rows }: { rows: Row[] }) {
+  const snooze = useMail((s) => s.snooze);
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <IconButton label="Snooze" active={open} onClick={() => setOpen(true)}><AlarmClock size={17} /></IconButton>
+      {open && (
+        <WhenDialog
+          title="Snooze until"
+          verb="Snooze"
+          note="Snoozed mail waits in the Snoozed folder and comes back as unread. Relay Inbox has to be running at that time; if it is not, the mail returns the next time it starts."
+          onClose={() => setOpen(false)}
+          onPick={(at) => {
+            setOpen(false);
+            void snooze(rows, at);
+          }}
+        />
+      )}
+    </>
   );
 }

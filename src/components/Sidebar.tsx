@@ -12,6 +12,8 @@ import { ALL_INBOXES } from "../lib/threads";
 import { dragged } from "./MessageList";
 import { Menu, Modal } from "./ui";
 import { UpdateCard } from "./Updater";
+import { openSettingsAt } from "./Settings";
+import { Clock } from "lucide-react";
 
 const SYSTEM_ORDER: FolderKind[] = ["inbox", "drafts", "sent", "starred", "archive", "spam", "trash", "all"];
 
@@ -101,6 +103,8 @@ export function Sidebar() {
   const setPanel = useMail((s) => s.setPanel);
   const compose = useMail((s) => s.compose);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
+  const scheduled = useMail((s) => s.scheduled.length);
+  const gmail = account?.provider === "gmail";
 
   const system = SYSTEM_ORDER.map((k) => folders.find((f) => f.kind === k)).filter((f): f is Folder => !!f);
   // Servers list folders in whatever order they like; people expect A to Z, with 2 before 10.
@@ -149,15 +153,30 @@ export function Sidebar() {
         )}
         {system.map((f) => <FolderRow key={f.path} folder={f} />)}
 
-        <div className="nav-heading">
-          <span>Folders</span>
-          <button type="button" aria-label="New folder" data-tip="New folder" onClick={() => setPrompt({ mode: "create", kind: "folder" })}><Plus size={14} /></button>
-        </div>
-        {custom.map((f) => <FolderRow key={f.path} folder={f} onManage={(folder, mode) => setPrompt({ mode, folder })} />)}
-        {!custom.length && <p className="nav-empty">No folders yet</p>}
+        {scheduled > 0 && (
+          <div className="nav-row">
+            <button type="button" className="nav-main" onClick={() => { openSettingsAt("automation"); setPanel("settings"); }} title="Messages waiting for their send time">
+              <Clock size={16} strokeWidth={1.75} />
+              <span className="nav-label">Scheduled</span>
+              <span className="nav-count">{scheduled}</span>
+            </button>
+          </div>
+        )}
 
-        {/* Labels are a Proton idea. On other servers everything is a folder. */}
-        {isProton(account) && (
+        {/* Gmail has labels instead of folders. */}
+        {!gmail && (
+          <>
+            <div className="nav-heading">
+              <span>Folders</span>
+              <button type="button" aria-label="New folder" data-tip="New folder" onClick={() => setPrompt({ mode: "create", kind: "folder" })}><Plus size={14} /></button>
+            </div>
+            {custom.map((f) => <FolderRow key={f.path} folder={f} onManage={(folder, mode) => setPrompt({ mode, folder })} />)}
+            {!custom.length && <p className="nav-empty">No folders yet</p>}
+          </>
+        )}
+
+        {/* Proton and Gmail have labels. On other servers everything is a folder. */}
+        {(isProton(account) || gmail) && (
           <>
             <div className="nav-heading">
               <span>Labels</span>

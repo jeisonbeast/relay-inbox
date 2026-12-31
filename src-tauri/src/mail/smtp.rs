@@ -128,6 +128,17 @@ pub fn build_calendar_reply(account: &Account, from: &str, organizer: &str, subj
         .map_err(|e| Error::Smtp(e.to_string()))
 }
 
+/// Mark a message as written by a program, so other auto-responders do not answer it and
+/// mail systems do not send their own out-of-office notes back.
+pub fn mark_automatic(message: &mut Message) {
+    use lettre::message::header::{HeaderName, HeaderValue};
+    for (name, value) in [("Auto-Submitted", "auto-replied"), ("X-Auto-Response-Suppress", "All"), ("Precedence", "auto_reply")] {
+        if let Ok(name) = HeaderName::new_from_ascii(name.to_string()) {
+            message.headers_mut().insert_raw(HeaderValue::new(name, value.to_string()));
+        }
+    }
+}
+
 pub fn message_id_of(message: &Message) -> String {
     message.headers().get_raw("Message-ID").unwrap_or("").trim().trim_matches(['<', '>']).to_string()
 }

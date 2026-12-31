@@ -1,3 +1,4 @@
+pub mod autoreply;
 pub mod ics;
 pub mod imap_client;
 pub mod links;

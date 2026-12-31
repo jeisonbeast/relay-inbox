@@ -3,6 +3,25 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.3.0 — 2026-12-31
+
+### New
+- **Rules**: file, label, star or mark mail as read as it arrives, by sender, recipient, subject or text. Settings > Rules & away, with a button to run them over what is already in the inbox.
+- **Snooze**: the alarm clock above a message hides it until the time you pick, then it comes back to the inbox as unread.
+- **Send later**: the clock next to Send holds a message until the time you pick. Waiting messages are listed under Scheduled and can be cancelled back into Drafts.
+- **Auto-reply**: an away message per account, with optional first and last day. Each person is answered once; newsletters, mailing lists and no-reply addresses are never answered.
+- **Gmail labels**: on Gmail accounts, labels show as labels. A message keeps its label chips, and adding or removing one works the same as on Proton.
+- **Open links through the proxy**: with a proxy set, a link can open in a private window inside Relay Inbox that goes through it and keeps no cookies or history. Settings > Privacy can make that the default.
+- **WireGuard**: the VPN guide in Settings > Privacy now also takes a pasted WireGuard configuration.
+- The link check shows the address as written in the message next to the cleaned one that will open.
+
+### Fixed
+- Links in messages did nothing when clicked on macOS and Linux.
+- The link check now lists the tracking tags that were removed from a link. Before, it was only ever shown the cleaned link and had nothing to report.
+
+### Good to know
+- Rules, snooze, send later and the auto-reply run inside Relay Inbox, so it has to be open (in the tray is fine). Anything that came due while it was closed is handled when it next starts.
+
 ## 0.2.0 — 2026-12-31
 
 ### New

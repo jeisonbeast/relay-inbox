@@ -13,6 +13,8 @@ const work: Account = {
   imapPort: 1143, smtpPort: 1025, security: "starttls", addresses: ["alex@riverastudio.example"], signature: "", signatures: {}, provider: "proton",
 };
 const accounts = [account, work];
+const scheduled: { id: number; account: string; at: number; subject: string; to: string[] }[] = [];
+let scheduledId = 0;
 
 const now = Math.floor(Date.now() / 1000);
 const HOUR = 3600;
@@ -226,6 +228,11 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
         const list = inFolder(path, a.account);
         return { path, name, kind, total: list.length, unread: list.filter((m) => !m.seen).length } satisfies Folder;
       });
+    case "folder_create": {
+      const path = `${a.kind === "label" ? "Labels" : "Folders"}/${a.name}`;
+      tree.push([path, a.name, a.kind]);
+      return path;
+    }
     case "messages_cached": return inFolder(a.folder, a.account).map(strip);
     case "sync_folder": {
       const list = inFolder(a.folder, a.account).map(strip);
@@ -258,6 +265,17 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
     case "privacy_stats":
       return { allTime: { trackers: 1284, links: 3907, images: 5120, unsubscribes: 41, messages: 2210 }, last30: { trackers: 212, links: 640, images: 811, unsubscribes: 6, messages: 388 } };
     case "outbox_count": return 0;
+    case "send_later":
+      scheduled.push({ id: ++scheduledId, account: a.account, at: a.at, subject: a.outgoing.subject, to: a.outgoing.to });
+      return null;
+    case "scheduled_list": return [...scheduled].sort((x, y) => x.at - y.at);
+    case "scheduled_cancel":
+      scheduled.splice(scheduled.findIndex((x) => x.id === a.id), 1);
+      return null;
+    case "wake_snoozed":
+      store.filter((m) => a.messageIds.includes(m.messageId) && m.folder === a.from).forEach((m) => { m.folder = "INBOX"; m.seen = false; });
+      return a.messageIds.length;
+    case "auto_reply": return 0;
     case "proxy_test": return "185.159.157.12";
     case "save_draft": return 999;
     case "send_message": return false;
@@ -296,7 +314,11 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
       store = store.filter((m) => m.folder !== a.folder);
       return n;
     }
-    case "inspect_link": return inspect(a.url);
+    case "inspect_link": {
+      // Demo mail is stored already cleaned, so make up what the sender would have written.
+      const dirty = /parcelway|fieldnotes|osdigest/.test(a.url) && !a.url.includes("utm_") ? `${a.url}${a.url.includes("?") ? "&" : "?"}utm_source=newsletter&utm_medium=email&utm_campaign=dec-31&mc_eid=8f2b61c9aa` : a.url;
+      return inspect(dirty);
+    }
     case "resolve_link": return { ...inspect("https://online.harborcu.example/statements/2026-12"), original: a.url, unwrappedFrom: "click.harborcu.example" };
     case "open_external": window.open(a.url, "_blank", "noopener");
       return null;

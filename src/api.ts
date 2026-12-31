@@ -4,7 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Account, AccountInput, BookContact, Contact, FileInfo, Folder, LinkReport, MessageDetail, MessageRef,
-  MessageSummary, Outgoing, PrivacyTotals, SyncResult,
+  MessageSummary, Outgoing, PrivacyTotals, ScheduledMessage, SyncResult,
 } from "./types";
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
@@ -56,6 +56,13 @@ export const api = {
   undoMove: (account: string, from: string, to: string, messageIds: string[]) => call<number>("undo_move", { account, from, to, messageIds }),
   removeLabel: (account: string, label: string, messageId: string) => call<void>("remove_label", { account, label, messageId }),
   emptyFolder: (account: string, folder: string) => call<number>("empty_folder", { account, folder }),
+  sendLater: (account: string, outgoing: Outgoing, at: number, repliedTo?: MessageRef, draft?: MessageRef) =>
+    call<void>("send_later", { account, outgoing, repliedTo, draft, at }),
+  scheduled: () => call<ScheduledMessage[]>("scheduled_list"),
+  cancelScheduled: (id: number) => call<void>("scheduled_cancel", { id }),
+  wakeSnoozed: (account: string, from: string, messageIds: string[]) => call<number>("wake_snoozed", { account, from, messageIds }),
+  autoReply: (account: string, folder: string, uids: number[], subject: string, body: string, days: number) =>
+    call<number>("auto_reply", { account, folder, uids, subject, body, days }),
   outboxCount: () => call<number>("outbox_count"),
   outboxFlush: (account: string) => call<{ done: number; rejected: number }>("outbox_flush", { account }),
 

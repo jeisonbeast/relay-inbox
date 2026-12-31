@@ -1,19 +1,27 @@
 import { useEffect, useState } from "react";
-import { FileStack, Info, Palette, ShieldCheck, Trash2, Users, X, ChevronRight } from "lucide-react";
+import { FileStack, Info, Palette, ShieldCheck, Trash2, Users, Workflow, X, ChevronRight } from "lucide-react";
 import { api, errorText, isTauri } from "../api";
 import logo from "../assets/logo.svg";
 import { useMail } from "../store";
 import type { Account, PrivacyTotals, Settings as SettingsType } from "../types";
 import { fileSize } from "../lib/format";
 import { AccountForm } from "./AccountForm";
+import { Automation } from "./Automation";
 import { Modal, Toggle } from "./ui";
 import { useUpdater } from "./Updater";
 
-type Tab = "general" | "privacy" | "templates" | "accounts" | "about";
+type Tab = "general" | "privacy" | "automation" | "templates" | "accounts" | "about";
+
+let startTab: Tab = "general";
+/** Make the settings window open on a given tab the next time it is shown. */
+export function openSettingsAt(tab: Tab) {
+  startTab = tab;
+}
 
 const TABS: { id: Tab; label: string; icon: typeof Info }[] = [
   { id: "general", label: "General", icon: Palette },
   { id: "privacy", label: "Privacy", icon: ShieldCheck },
+  { id: "automation", label: "Rules & away", icon: Workflow },
   { id: "templates", label: "Templates", icon: FileStack },
   { id: "accounts", label: "Accounts", icon: Users },
   { id: "about", label: "About", icon: Info },
@@ -170,6 +178,23 @@ function Templates() {
   );
 }
 
+/** Pull what the tunnel needs out of a WireGuard configuration file. */
+export function parseWireGuard(text: string) {
+  const get = (key: string) => text.match(new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*$`, "im"))?.[1] ?? "";
+  const endpoint = get("Endpoint");
+  const cut = endpoint.lastIndexOf(":");
+  const host = (cut > 0 ? endpoint.slice(0, cut) : endpoint).replace(/^\[|\]$/g, "");
+  const port = cut > 0 ? endpoint.slice(cut + 1) : "";
+  // The container handles IPv4 addresses; an IPv6 one next to it is left out.
+  const addresses = get("Address").split(",").map((a) => a.trim()).filter((a) => a && !a.includes(":")).join(",");
+  const out = { privateKey: get("PrivateKey"), publicKey: get("PublicKey"), presharedKey: get("PresharedKey"), addresses, host, port, problem: "" };
+  if (!out.privateKey || !out.publicKey) out.problem = "This does not look like a WireGuard configuration: PrivateKey or PublicKey is missing.";
+  else if (!addresses) out.problem = "The Address line is missing or has no IPv4 address.";
+  else if (!host || !port) out.problem = "The Endpoint line is missing.";
+  else if (!/^[0-9.]+$/.test(host) && !host.includes(":")) out.problem = `The server is given by name (${host}). The container needs its IP address: look it up and replace the name in the Endpoint line.`;
+  return out;
+}
+
 function Privacy() {
   const settings = useMail((s) => s.settings);
   const update = useMail((s) => s.updateSettings);
@@ -183,18 +208,36 @@ function Privacy() {
   const [vpnPass, setVpnPass] = useState("");
   const [vpnCountry, setVpnCountry] = useState("Netherlands");
   const [copied, setCopied] = useState(false);
+  const [vpnKind, setVpnKind] = useState<"openvpn" | "wireguard">("openvpn");
+  const [wgText, setWgText] = useState("");
+  const wg = parseWireGuard(wgText);
   // Typed here only to build the command. Nothing in this box is saved or sent anywhere.
   const quoted = (v: string, fallback: string) => `'${(v.trim() || fallback).replace(/'/g, "'\\''")}'`;
-  const vpnCommand = [
-    "docker run -d --name relay-inbox-vpn --restart unless-stopped",
-    "--cap-add=NET_ADMIN --device /dev/net/tun",
-    "-e VPN_SERVICE_PROVIDER=protonvpn",
-    `-e OPENVPN_USER=${quoted(vpnUser, "OPENVPN-USERNAME")}`,
-    `-e OPENVPN_PASSWORD=${quoted(vpnPass, "OPENVPN-PASSWORD")}`,
-    `-e SERVER_COUNTRIES=${quoted(vpnCountry, "Netherlands")}`,
-    "-e HTTPPROXY=on -p 127.0.0.1:8888:8888",
-    "qmcgaw/gluetun",
-  ].join(" ");
+  const head = ["docker run -d --name relay-inbox-vpn --restart unless-stopped", "--cap-add=NET_ADMIN --device /dev/net/tun"];
+  const tail = ["-e HTTPPROXY=on -p 127.0.0.1:8888:8888", "qmcgaw/gluetun"];
+  const secret = vpnKind === "wireguard" ? wg.privateKey : vpnPass.trim();
+  const vpnCommand = (vpnKind === "wireguard"
+    ? [
+        ...head,
+        "-e VPN_SERVICE_PROVIDER=custom -e VPN_TYPE=wireguard",
+        `-e WIREGUARD_PRIVATE_KEY=${quoted(wg.privateKey, "PRIVATE-KEY")}`,
+        `-e WIREGUARD_ADDRESSES=${quoted(wg.addresses, "10.2.0.2/32")}`,
+        `-e WIREGUARD_PUBLIC_KEY=${quoted(wg.publicKey, "SERVER-PUBLIC-KEY")}`,
+        `-e WIREGUARD_ENDPOINT_IP=${quoted(wg.host, "SERVER-IP")}`,
+        `-e WIREGUARD_ENDPOINT_PORT=${quoted(wg.port, "51820")}`,
+        ...(wg.presharedKey ? [`-e WIREGUARD_PRESHARED_KEY=${quoted(wg.presharedKey, "")}`] : []),
+        ...tail,
+      ]
+    : [
+        ...head,
+        "-e VPN_SERVICE_PROVIDER=protonvpn",
+        `-e OPENVPN_USER=${quoted(vpnUser, "OPENVPN-USERNAME")}`,
+        `-e OPENVPN_PASSWORD=${quoted(vpnPass, "OPENVPN-PASSWORD")}`,
+        `-e SERVER_COUNTRIES=${quoted(vpnCountry, "Netherlands")}`,
+        ...tail,
+      ]
+  ).join(" ");
+  const shownCommand = secret ? vpnCommand.replace(quoted(secret, ""), "'••••••••'") : vpnCommand;
   const useVpnProxy = () => {
     setProxyText("http://127.0.0.1:8888");
     setProxyNote(null);
@@ -264,31 +307,49 @@ function Privacy() {
       </div>
       {proxyNote && <p className={proxyNote.ok ? "form-ok" : "form-error"}>{proxyNote.text}</p>}
       <button type="button" className={`disclosure${vpnOpen ? " is-open" : ""}`} onClick={() => setVpnOpen((v) => !v)}>
-        <ChevronRight size={14} />Use Proton VPN for this
+        <ChevronRight size={14} />Use a VPN for this (Proton VPN, WireGuard)
       </button>
       {vpnOpen && (
         <div className="vpn-help">
-          <p>A mail app cannot open a VPN tunnel by itself: that needs administrator rights and a network driver. A small Docker container can, using your Proton VPN OpenVPN username and password, and it offers the tunnel to Relay Inbox as a proxy. Only pictures in mail go through it, the rest of your computer is untouched.</p>
+          <p>A mail app cannot open a VPN tunnel by itself: that needs administrator rights and a network driver. A small Docker container can, and it offers the tunnel to Relay Inbox as a proxy. Only pictures in mail and links you open through the proxy use it; the rest of your computer is untouched.</p>
+          <Segmented value={vpnKind} onChange={setVpnKind} options={[{ id: "openvpn", label: "Proton VPN login (OpenVPN)" }, { id: "wireguard", label: "WireGuard config" }]} />
           <ol>
-            <li>Sign in at account.protonvpn.com and find the section named OpenVPN / IKEv2 username. That username and password are not your Proton sign-in.</li>
-            <li>
-              Fill them in to build the command. They stay in this box and are not saved.
-              <div className="form-pair" style={{ marginTop: 8 }}>
-                <input className="field" value={vpnUser} onChange={(e) => setVpnUser(e.target.value)} placeholder="OpenVPN username" spellCheck={false} autoComplete="off" />
-                <input className="field" type="password" value={vpnPass} onChange={(e) => setVpnPass(e.target.value)} placeholder="OpenVPN password" autoComplete="off" />
-              </div>
-              <input className="field" style={{ marginTop: 8 }} value={vpnCountry} onChange={(e) => setVpnCountry(e.target.value)} placeholder="Country to exit from" spellCheck={false} />
-            </li>
+            {vpnKind === "openvpn" ? (
+              <>
+                <li>Sign in at account.protonvpn.com and find the section named OpenVPN / IKEv2 username. That username and password are not your Proton sign-in.</li>
+                <li>
+                  Fill them in to build the command. They stay in this box and are not saved.
+                  <div className="form-pair" style={{ marginTop: 8 }}>
+                    <input className="field" value={vpnUser} onChange={(e) => setVpnUser(e.target.value)} placeholder="OpenVPN username" spellCheck={false} autoComplete="off" />
+                    <input className="field" type="password" value={vpnPass} onChange={(e) => setVpnPass(e.target.value)} placeholder="OpenVPN password" autoComplete="off" />
+                  </div>
+                  <input className="field" style={{ marginTop: 8 }} value={vpnCountry} onChange={(e) => setVpnCountry(e.target.value)} placeholder="Country to exit from" spellCheck={false} />
+                </li>
+              </>
+            ) : (
+              <>
+                <li>Download a WireGuard configuration from your VPN (Proton VPN: account.protonvpn.com, Downloads, WireGuard configuration) or use one from your own server.</li>
+                <li>
+                  Paste the whole file. It stays in this box and is not saved.
+                  <textarea className="field wg-text" rows={6} value={wgText} onChange={(e) => setWgText(e.target.value)} placeholder={"[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n\n[Peer]\nPublicKey = ...\nEndpoint = 203.0.113.10:51820"} spellCheck={false} autoComplete="off" />
+                  {wgText.trim() && wg.problem && <p className="form-error">{wg.problem}</p>}
+                  {wgText.trim() && !wg.problem && <p className="form-ok">Read the keys, the address {wg.addresses} and the server {wg.host}:{wg.port}.</p>}
+                </li>
+              </>
+            )}
             <li>
               Run it once in a terminal. Docker starts it again by itself after a restart.
-              <pre>{vpnCommand.replace(vpnPass.trim() ? quoted(vpnPass, "") : "\u0000", "'••••••••'")}</pre>
-              <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(vpnCommand).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800); })}>{copied ? "Copied" : "Copy command"}</button>
+              <pre>{shownCommand}</pre>
+              <button type="button" className="btn" disabled={vpnKind === "wireguard" && (!wgText.trim() || !!wg.problem)} onClick={() => void navigator.clipboard.writeText(vpnCommand).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800); })}>{copied ? "Copied" : "Copy command"}</button>
               <button type="button" className="btn" onClick={useVpnProxy}>Use this proxy</button>
             </li>
-            <li>Press Test above. The address it reports should be Proton VPN's, not yours.</li>
+            <li>Press Test above. The address it reports should be the VPN's, not yours.</li>
           </ol>
         </div>
       )}
+      <Item title="Open links through the proxy" text="Links open in a private window inside Relay Inbox that goes through the proxy and keeps no cookies or history, instead of in your browser. The link check offers both either way.">
+        <Toggle label="Open links through the proxy" checked={settings.linksThroughProxy && !!settings.imageProxy} onChange={(linksThroughProxy) => update({ linksThroughProxy })} />
+      </Item>
       <Item title="Show images automatically when the proxy is on" text="Senders can still tell that a picture was fetched, just not from where.">
         <Toggle label="Show images automatically through the proxy" checked={settings.proxyAutoLoad && !!settings.imageProxy} onChange={(proxyAutoLoad) => update({ proxyAutoLoad })} />
       </Item>
@@ -469,7 +530,11 @@ function About() {
 
 export function Settings() {
   const setPanel = useMail((s) => s.setPanel);
-  const [tab, setTab] = useState<Tab>("general");
+  const [tab, setTab] = useState<Tab>(() => {
+    const first = startTab;
+    startTab = "general";
+    return first;
+  });
   return (
     <Modal onClose={() => setPanel(null)} width={760} className="settings">
       <nav className="settings-nav">
@@ -484,6 +549,7 @@ export function Settings() {
         <button type="button" className="icon-btn settings-close" aria-label="Close" onClick={() => setPanel(null)}><X size={16} /></button>
         {tab === "general" && <General />}
         {tab === "privacy" && <Privacy />}
+        {tab === "automation" && <Automation />}
         {tab === "templates" && <Templates />}
         {tab === "accounts" && <Accounts />}
         {tab === "about" && <About />}

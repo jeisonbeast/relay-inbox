@@ -9,6 +9,7 @@ import { ALL_INBOXES, conversations, folderByKind, rowKey } from "./lib/threads"
 import type { Row } from "./lib/threads";
 import { closeThisWindow, notifyMain, popView, takePoppedDraft } from "./lib/windows";
 import { AccountForm, Welcome } from "./components/AccountForm";
+import { applyRules, sendAutoReplies, sendScheduled, wakeSnoozed } from "./lib/automation";
 import { Composer } from "./components/Composer";
 import { Contacts } from "./components/Contacts";
 import { LinkDialog } from "./components/LinkDialog";
@@ -58,8 +59,15 @@ async function checkMail(only?: string) {
         const spam = folderByKind(s.foldersBy[account.id], "spam");
         if (unwanted.length && spam) await api.move(account.id, "INBOX", unwanted.map((m) => m.uid), spam.path).catch(() => {});
       }
-      void s.refreshFolders(account.id);
       fresh = fresh.filter((m) => !blocked.has(m.from.email.toLowerCase()));
+      // Rules first, so mail a rule files away is neither announced nor answered twice.
+      const filed = await applyRules(account, fresh);
+      if (filed.length) {
+        fresh = fresh.filter((m) => !filed.includes(m));
+        if (onScreen(account.id)) void s.sync();
+      }
+      void sendAutoReplies(account, fresh);
+      void s.refreshFolders(account.id);
       // No need to announce mail the person is already looking at.
       if (!fresh.length || !s.settings.notifications || (document.hasFocus() && onScreen(account.id))) continue;
       const one = fresh.length === 1 ? fresh[0] : null;
@@ -224,6 +232,25 @@ function MainWindow() {
     }, 6 * 60 * 60 * 1000);
     return () => window.clearInterval(every6h);
   }, []);
+
+  // Once a minute: bring back snoozed mail and send scheduled mail that is due.
+  useEffect(() => {
+    if (!hasAccount) return;
+    const tick = async () => {
+      const woken = await wakeSnoozed();
+      if (woken.length && useMail.getState().settings.notifications) {
+        await notify(woken.length === 1 ? "Back in your inbox" : `${woken.length} snoozed messages are back`, woken.length === 1 ? woken[0] : woken.slice(0, 3).join(", "));
+      }
+      const sent = await sendScheduled();
+      if (sent) useMail.getState().toast(sent === 1 ? "Scheduled message sent" : `${sent} scheduled messages sent`, "ok");
+    };
+    const first = window.setTimeout(() => void tick(), 4000);
+    const timer = window.setInterval(() => void tick(), 60_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [hasAccount]);
 
   // The timed check. Every fifth round also refreshes Sent and the label folders.
   useEffect(() => {

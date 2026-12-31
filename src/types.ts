@@ -69,6 +69,8 @@ export interface PrivacyReport {
   blockedImages: number;
   cleanedLinks: number;
   trackedLinks: number;
+  /** Cleaned link -> the link as the sender wrote it. */
+  originals?: Record<string, string>;
 }
 
 export interface Unsubscribe {
@@ -189,6 +191,57 @@ export interface FileInfo {
   size: number;
 }
 
+export interface RuleCondition {
+  field: "from" | "to" | "subject" | "preview";
+  op: "contains" | "notContains" | "is";
+  value: string;
+}
+
+/** Something done to new mail as it arrives in the inbox. */
+export interface Rule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  account: string;
+  match: "all" | "any";
+  conditions: RuleCondition[];
+  /** A folder path, or "@archive", "@trash", "@spam". Empty leaves the message where it is. */
+  moveTo: string;
+  /** Path of a label to add. */
+  label: string;
+  markRead: boolean;
+  star: boolean;
+}
+
+export interface Snoozed {
+  account: string;
+  messageId: string;
+  subject: string;
+  /** The folder it is waiting in. */
+  folder: string;
+  /** Seconds since 1970. */
+  until: number;
+}
+
+export interface AutoReply {
+  enabled: boolean;
+  /** First and last day, as YYYY-MM-DD. Empty means no limit on that side. */
+  from: string;
+  until: string;
+  subject: string;
+  body: string;
+  /** Answer the same person again only after this many days. */
+  days: number;
+}
+
+export interface ScheduledMessage {
+  id: number;
+  account: string;
+  at: number;
+  subject: string;
+  to: string[];
+}
+
 export interface Settings {
   theme: "system" | "light" | "dark";
   density: "comfortable" | "compact";
@@ -216,6 +269,12 @@ export interface Settings {
   imageProxy: string;
   /** With a proxy set, show pictures without asking each time. */
   proxyAutoLoad: boolean;
+  /** With a proxy set, open links in a private window that goes through it. */
+  linksThroughProxy: boolean;
+  rules: Rule[];
+  snoozed: Snoozed[];
+  /** Away messages, by account id. */
+  autoReply: Record<string, AutoReply>;
 }
 
 export const defaultSettings: Settings = {
@@ -238,6 +297,10 @@ export const defaultSettings: Settings = {
   blockedSenders: [],
   imageProxy: "",
   proxyAutoLoad: false,
+  linksThroughProxy: false,
+  rules: [],
+  snoozed: [],
+  autoReply: {},
 };
 
 /** What the composer is working on. */

@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { open as pickFiles } from "@tauri-apps/plugin-dialog";
 import {
   Bold, Eraser, ExternalLink, FileStack, Image as ImageIcon, Italic, Link as LinkIcon, List, ListOrdered, Maximize2, Minimize2,
-  Paperclip, Quote, Send, Strikethrough, Trash2, Underline, X,
+  Clock, Paperclip, Quote, Send, Strikethrough, Trash2, Underline, X,
 } from "lucide-react";
+import { WhenDialog } from "./WhenDialog";
 import { api, errorText, isTauri } from "../api";
 import { useMail } from "../store";
 import type { Contact, Draft } from "../types";
@@ -133,6 +134,8 @@ export function Composer({ draft, windowed = false }: Props) {
   const templates = useMail((s) => s.settings.templates);
   const updateSettings = useMail((s) => s.updateSettings);
   const deliver = useMail((s) => s.deliver);
+  const deliverLater = useMail((s) => s.deliverLater);
+  const [later, setLater] = useState(false);
   const closeInline = useMail((s) => s.closeComposer);
   const toast = useMail((s) => s.toast);
   const refreshFolders = useMail((s) => s.refreshFolders);
@@ -288,7 +291,7 @@ export function Composer({ draft, windowed = false }: Props) {
     void attachFiles(pasted.filter((f) => !f.type.startsWith("image/")));
   };
 
-  const send = async () => {
+  const send = async (at?: number) => {
     const all = [...to, ...cc, ...bcc];
     if (!all.length) return toast("Add at least one recipient.", "error");
     const bad = all.find((t) => !isEmail(t));
@@ -300,13 +303,14 @@ export function Composer({ draft, windowed = false }: Props) {
     await settle();
     const snap = snapshot();
     const outgoing = toOutgoing(snap, plainText());
-    if (!windowed) return deliver(snap, outgoing);
+    if (!windowed) return at ? void deliverLater(snap, outgoing, at) : deliver(snap, outgoing);
 
     // A window of its own has nowhere to show an Undo toast, so it sends straight away.
     setBusy(true);
     try {
       const fromDrafts = snap.draftUid !== undefined && drafts ? { folder: drafts.path, uid: snap.draftUid } : undefined;
-      await api.send(snap.accountId, outgoing, snap.repliedTo, fromDrafts);
+      if (at) await api.sendLater(snap.accountId, outgoing, at, snap.repliedTo, fromDrafts);
+      else await api.send(snap.accountId, outgoing, snap.repliedTo, fromDrafts);
       await notifyMain("popout-changed");
       await closeThisWindow();
     } catch (e) {
@@ -510,6 +514,19 @@ export function Composer({ draft, windowed = false }: Props) {
           <Send size={14} />
           {busy && windowed ? "Sending..." : confirmBlank ? "Send without a subject" : "Send"}
         </button>
+        <IconButton label="Send later" active={later} disabled={busy} onClick={() => setLater(true)}><Clock size={15} /></IconButton>
+        {later && (
+          <WhenDialog
+            title="Send later"
+            verb="Schedule"
+            note="The message is kept on this computer and goes out at that time if Relay Inbox is running, or as soon as it next starts."
+            onClose={() => setLater(false)}
+            onPick={(at) => {
+              setLater(false);
+              void send(at);
+            }}
+          />
+        )}
         <div className="format">
           <IconButton label="Bold" hint="Ctrl+B" onClick={() => exec("bold")}><Bold size={15} /></IconButton>
           <IconButton label="Italic" hint="Ctrl+I" onClick={() => exec("italic")}><Italic size={15} /></IconButton>

@@ -78,3 +78,41 @@ export async function notifyMain(event: "popout-changed") {
   const { emitTo } = await import("@tauri-apps/api/event");
   await emitTo("main", event, null).catch(() => {});
 }
+
+/** The proxy address in the form a browser window understands. */
+export function windowProxy(proxy: string): string {
+  let p = proxy.trim();
+  if (!p) return "";
+  if (!/^[a-z0-9+]+:\/\//i.test(p)) p = `http://${p}`;
+  return p.replace(/^socks5h:/i, "socks5:").replace(/^socks:/i, "socks5:");
+}
+
+/**
+ * Open a web page in a window of its own whose traffic goes through the proxy. The window
+ * keeps no cookies or history, and the page in it cannot reach anything in Relay Inbox.
+ */
+export async function openPrivately(url: string, proxy: string) {
+  const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch {
+    // Keep the raw text as the title.
+  }
+  // The "view-" windows are given no permissions at all in src-tauri/capabilities.
+  const label = `view-${Date.now().toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+  const win = new WebviewWindow(label, {
+    url,
+    title: `${host} (private, through the proxy)`,
+    width: 1180,
+    height: 820,
+    minWidth: 480,
+    minHeight: 360,
+    proxyUrl: windowProxy(proxy),
+    incognito: true,
+  });
+  return new Promise<void>((resolve, reject) => {
+    void win.once("tauri://created", () => resolve());
+    void win.once("tauri://error", (e) => reject(new Error(String(e.payload))));
+  });
+}

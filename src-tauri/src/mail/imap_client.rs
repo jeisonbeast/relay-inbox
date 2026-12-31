@@ -1,6 +1,6 @@
 //! Everything that talks IMAP: to Bridge for Proton, or straight to any other mail server.
 
-use super::model::{Account, Folder, MessageSummary};
+use super::model::{Account, Folder, Layout, MessageSummary};
 use super::parse::{self, Flags};
 use super::store::Store;
 use crate::error::{Error, Result};
@@ -42,7 +42,8 @@ pub fn encode_name(name: &str) -> String {
     utf7_imap::encode_utf7_imap(name.to_string())
 }
 
-fn classify(path: &str, attrs: &[NameAttribute], delimiter: &str, bridge: bool) -> (&'static str, String) {
+fn classify(path: &str, attrs: &[NameAttribute], delimiter: &str, layout: Layout) -> (&'static str, String) {
+    let bridge = layout == Layout::Bridge;
     // Servers other than Bridge mark their special folders with these attributes.
     let special = attrs.iter().find_map(|a| match a {
         NameAttribute::Sent => Some("sent"),
@@ -99,7 +100,8 @@ fn classify(path: &str, attrs: &[NameAttribute], delimiter: &str, bridge: bool) 
             name = rest.to_string();
         }
     }
-    ("folder", name)
+    // On Gmail these are labels: one message can carry several and still be in the inbox.
+    (if layout == Layout::Gmail { "label" } else { "folder" }, name)
 }
 
 /// The character this server puts between a folder and its subfolder.
@@ -132,18 +134,22 @@ pub fn drain(sess: &mut Session) {
     let _ = sess.take_all_unsolicited();
 }
 
-pub fn list_folders(sess: &mut Session, bridge: bool) -> Result<Vec<Folder>> {
+pub fn list_folders(sess: &mut Session, layout: Layout) -> Result<Vec<Folder>> {
     let names = sess.list(Some(""), Some("*"))?;
     let mut entries: Vec<(String, &'static str, String)> = Vec::new();
     for n in names.iter() {
         if n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect)) {
             continue;
         }
-        let (mut kind, name) = classify(n.name(), n.attributes(), n.delimiter().unwrap_or("/"), bridge);
+        let (mut kind, name) = classify(n.name(), n.attributes(), n.delimiter().unwrap_or("/"), layout);
         // Two mailboxes can both look like Sent ("Sent" and "Sent Items"). The first keeps the
         // role and the rest stay ordinary folders, or one of them could never be opened.
         if !matches!(kind, "folder" | "label" | "other") && entries.iter().any(|e| e.1 == kind) {
-            kind = if bridge { "other" } else { "folder" };
+            kind = match layout {
+                Layout::Bridge => "other",
+                Layout::Gmail => "label",
+                Layout::Plain => "folder",
+            };
             entries.push((n.name().to_string(), kind, decode_name(n.name())));
             continue;
         }
@@ -421,6 +427,28 @@ pub fn move_back(sess: &mut Session, from: &str, to: &str, message_ids: &[String
     Ok(uids.len() as u32)
 }
 
+/// A snoozed message comes back: move it to the inbox and make it unread, so it shows up the
+/// way new mail does. Returns how many were found and moved.
+pub fn wake(sess: &mut Session, from: &str, inbox: &str, message_ids: &[String]) -> Result<u32> {
+    let moved = move_back(sess, from, inbox, message_ids)?;
+    for id in message_ids {
+        if let Some(uid) = uids_by_message_id(sess, inbox, id)?.into_iter().max() {
+            store_flag(sess, inbox, &[uid], "seen", false)?;
+        }
+    }
+    Ok(moved)
+}
+
+/// The header block of each message, for decisions that need more than the list shows.
+pub fn fetch_headers(sess: &mut Session, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+    if uids.is_empty() {
+        return Ok(vec![]);
+    }
+    sess.examine(folder)?;
+    let fetched = sess.uid_fetch(uid_set(uids), "(UID BODY.PEEK[HEADER])")?;
+    Ok(fetched.iter().filter_map(|f| Some((f.uid?, f.header()?.to_vec()))).collect())
+}
+
 /// Wait in IMAP IDLE on the selected mailbox. True when the server reported a change, false
 /// when the timeout passed quietly.
 pub fn idle(sess: &mut Session, timeout: std::time::Duration) -> Result<bool> {
@@ -460,16 +488,19 @@ mod live {
     fn folders_are_sorted_into_roles_on_any_server() {
         let none: &[NameAttribute] = &[];
         // Bridge keeps people's own mailboxes under Folders/ and Labels/.
-        assert_eq!(classify("Folders/Receipts", none, "/", true), ("folder", "Receipts".into()));
-        assert_eq!(classify("Labels/Follow up", none, "/", true), ("label", "Follow up".into()));
+        assert_eq!(classify("Folders/Receipts", none, "/", Layout::Bridge), ("folder", "Receipts".into()));
+        assert_eq!(classify("Labels/Follow up", none, "/", Layout::Bridge), ("label", "Follow up".into()));
         // Gmail marks its special folders and hides them inside "[Gmail]".
-        assert_eq!(classify("[Gmail]/Sent Mail", &[NameAttribute::Sent], "/", false), ("sent", "Sent".into()));
-        assert_eq!(classify("[Gmail]/All Mail", &[NameAttribute::All], "/", false), ("all", "All Mail".into()));
-        assert_eq!(classify("[Gmail]/Important", none, "/", false).1, "Important");
+        assert_eq!(classify("[Gmail]/Sent Mail", &[NameAttribute::Sent], "/", Layout::Plain), ("sent", "Sent".into()));
+        assert_eq!(classify("[Gmail]/All Mail", &[NameAttribute::All], "/", Layout::Plain), ("all", "All Mail".into()));
+        assert_eq!(classify("[Gmail]/Important", none, "/", Layout::Plain).1, "Important");
         // A plain server: names decide, a dot can be the separator, and the rest are folders.
-        assert_eq!(classify("Deleted Items", none, ".", false).0, "trash");
-        assert_eq!(classify("Clients.Acme", none, ".", false), ("folder", "Clients/Acme".into()));
-        assert_eq!(classify("Folders/Receipts", none, "/", false), ("folder", "Folders/Receipts".into()));
+        assert_eq!(classify("Deleted Items", none, ".", Layout::Plain).0, "trash");
+        assert_eq!(classify("Clients.Acme", none, ".", Layout::Plain), ("folder", "Clients/Acme".into()));
+        assert_eq!(classify("Folders/Receipts", none, "/", Layout::Plain), ("folder", "Folders/Receipts".into()));
+        // Gmail: what is left over are labels, not folders.
+        assert_eq!(classify("Clients", none, "/", Layout::Gmail), ("label", "Clients".into()));
+        assert_eq!(classify("[Gmail]/Sent Mail", &[NameAttribute::Sent], "/", Layout::Gmail).0, "sent");
     }
 
     /// The same server treated as an ordinary provider instead of Bridge.
@@ -484,7 +515,7 @@ mod live {
         let stamp = chrono::Utc::now().timestamp();
         let path = encode_name(&format!("Plain test {stamp}"));
         create_mailbox(&mut sess, &path).expect("create at the top level");
-        let folders = list_folders(&mut sess, false).expect("list");
+        let folders = list_folders(&mut sess, Layout::Plain).expect("list");
         assert!(folders.iter().any(|f| f.path == path && f.kind == "folder"), "top-level mailboxes are folders: {folders:?}");
         assert!(!folders.iter().any(|f| f.kind == "label" || f.kind == "other"), "no labels or leftovers off Bridge");
 
@@ -492,7 +523,7 @@ mod live {
         let sent = folders.iter().find(|f| f.kind == "sent").expect("sent folder").clone();
         let raw = format!("From: a@example.com\r\nTo: b@example.com\r\nSubject: Sent copy {stamp}\r\nMessage-ID: <sent-{stamp}@selftest>\r\n\r\nHello\r\n");
         append(&mut sess, &sent.path, raw.as_bytes(), false).expect("file the sent copy");
-        let after = list_folders(&mut sess, false).unwrap().into_iter().find(|f| f.kind == "sent").unwrap();
+        let after = list_folders(&mut sess, Layout::Plain).unwrap().into_iter().find(|f| f.kind == "sent").unwrap();
         assert_eq!(after.total, sent.total + 1);
         assert_eq!(after.unread, sent.unread, "a sent copy is not unread mail");
 
@@ -507,7 +538,7 @@ mod live {
         let store = Store::in_memory();
         let mut sess = connect(&account, &pass).expect("login");
 
-        let folders = list_folders(&mut sess, true).expect("list");
+        let folders = list_folders(&mut sess, Layout::Bridge).expect("list");
         let kind = |k: &str| folders.iter().find(|f| f.kind == k).map(|f| f.path.clone());
         assert!(kind("inbox").is_some(), "no inbox in {folders:?}");
         let archive = kind("archive").expect("archive folder");
@@ -525,7 +556,7 @@ mod live {
         // Appended without \Seen so it counts as new mail.
         sess.append("INBOX", raw.as_bytes()).finish().expect("append");
 
-        let inbox = list_folders(&mut sess, true).unwrap().into_iter().find(|f| f.kind == "inbox").unwrap();
+        let inbox = list_folders(&mut sess, Layout::Bridge).unwrap().into_iter().find(|f| f.kind == "inbox").unwrap();
         assert!(inbox.total >= 1 && inbox.unread >= 1, "folder counts should be real numbers, got {} / {}", inbox.total, inbox.unread);
 
         let outcome = sync_folder(&mut sess, &store, "test", "INBOX", 50).expect("second sync");
@@ -613,7 +644,7 @@ mod live {
         create_mailbox(&mut sess, &path).expect("create folder");
         let renamed = encode_name(&format!("Folders/Self test renamed {stamp}"));
         rename_mailbox(&mut sess, &path, &renamed).expect("rename folder");
-        assert!(list_folders(&mut sess, true).unwrap().iter().any(|f| f.path == renamed && f.kind == "folder"));
+        assert!(list_folders(&mut sess, Layout::Bridge).unwrap().iter().any(|f| f.path == renamed && f.kind == "folder"));
         delete_mailbox(&mut sess, &renamed).expect("delete folder");
 
         // Drafts

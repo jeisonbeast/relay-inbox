@@ -33,11 +33,14 @@ Screenshots show sample mail.
 - Search as you type in the current folder or everywhere, full-text search through Bridge on Enter
 - Calendar invitations with Accept / Maybe / Decline
 - Attachment preview (pictures, PDF, text, audio, video), print, save as PDF or `.eml`
+- Rules that file, label, star or mark mail as it arrives
+- Snooze a message until later
+- Auto-reply while you are away, which never answers newsletters or other automatic mail
 - Pop-out windows for a message or the composer
 
 **Writing**
 
-- Rich text composer with attachments, Cc/Bcc, drafts that save themselves, and undo send
+- Rich text composer with attachments, Cc/Bcc, drafts that save themselves, undo send and send later
 - Paste pictures into the text, drop files to attach
 - Templates, and a signature per address
 - An address book with `.vcf` import and export
@@ -48,10 +51,11 @@ Screenshots show sample mail.
 - Remote images stay hidden until you ask, with an allow list for senders you trust
 - Optional image proxy: pictures are fetched through your own HTTP or SOCKS5 proxy, so senders never see your IP address
 - Tracking tags (`utm_*`, `fbclid`, `gclid` and friends) are removed from links, and known redirect wrappers (Google, Outlook Safe Links, Proofpoint and others) are skipped
-- Before a link opens you see where it really goes. For click-tracking links you can look up the real destination first
+- Before a link opens you see where it really goes, next to what the sender wrote. For click-tracking links you can look up the real destination first
+- With a proxy set, links can open in a private window that goes through it instead of in your browser
 - One-click unsubscribe (RFC 8058), with mailto and web fallbacks
 - Block a sender, and see running totals of what has been blocked
-- Messages render in a sandboxed frame with scripts disabled and a strict content policy
+- Messages are sanitised and shown in a sandboxed frame under two separate content policies, each of which blocks scripts on its own
 - Your Bridge password lives in the system keychain (Credential Manager, Keychain, Secret Service)
 
 **App**
@@ -156,10 +160,12 @@ The workflow needs one repository secret, `TAURI_SIGNING_PRIVATE_KEY`, holding t
 
 ## Good to know
 
+- Rules, snooze, send later and the auto-reply run inside Relay Inbox, not on the mail server. They work while it is open (in the tray counts) and catch up when it next starts. For an away message that works with the computer off, use your provider's own (for Proton, at mail.proton.me).
+- "Open through proxy" shows the page in a small private window inside Relay Inbox. It is a plain page viewer without tabs, an address bar or downloads, and on macOS it needs macOS 14 or newer.
 - Blocking a sender happens in Relay Inbox, not in your Proton account. Proton's own block list, filters and auto-reply are not reachable through Bridge.
 - Conversations are built from the mail Relay Inbox has downloaded: the folder you are in, Sent, your labels and the most recent part of All Mail. A very old message filed away long ago may be missing from a thread until that folder has been opened once.
 - Label chips appear once the label folders have been fetched, a few seconds after the first start.
-- The image proxy takes an HTTP or SOCKS5 address (Settings > Privacy). Relay Inbox does not contain a VPN client, because opening a tunnel needs administrator rights and a network driver. Settings > Privacy > "Use Proton VPN for this" builds a one-line Docker command ([Gluetun](https://github.com/qdm12/gluetun)) from your Proton VPN OpenVPN username and password; it runs the tunnel and hands it to Relay Inbox as a proxy on `127.0.0.1:8888`. Or run the Proton VPN app on the computer, which covers everything. A local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`) both work as proxies.
+- The image proxy takes an HTTP or SOCKS5 address (Settings > Privacy). Relay Inbox does not contain a VPN client, because opening a tunnel needs administrator rights and a network driver. Settings > Privacy > "Use Proton VPN for this" builds a one-line Docker command ([Gluetun](https://github.com/qdm12/gluetun)) from your Proton VPN OpenVPN username and password, or from a pasted WireGuard configuration; it runs the tunnel and hands it to Relay Inbox as a proxy on `127.0.0.1:8888`. Or run the Proton VPN app on the computer, which covers everything. A local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`) both work as proxies.
 - On Linux the tray icon needs `libayatana-appindicator3`. Without it Relay Inbox runs as a normal window.
 
 ## Not there yet
