@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="96" alt="Relay Inbox logo">
+</p>
+
 # Relay Inbox
 
 A desktop mail client for Proton Mail. It talks to [Proton Mail Bridge](https://proton.me/mail/bridge) on your own machine, so your mail stays end-to-end encrypted with Proton and nothing goes through a server of mine.
@@ -5,6 +9,17 @@ A desktop mail client for Proton Mail. It talks to [Proton Mail Bridge](https://
 I built it because I wanted the privacy tools from Proton's web app (tracker blocking, clean links) in a native window that opens fast and gets out of the way.
 
 Windows is the main target right now. macOS and Linux builds come out of the same code and are published with each release, but they get less testing.
+
+![A conversation open in Relay Inbox, with the folder list and inbox beside it](docs/screenshots/conversation.png)
+
+| | |
+| --- | --- |
+| ![Checking where a tracking link really goes before opening it](docs/screenshots/link-check.png) Check where a link really goes before it opens | ![A calendar invitation with Accept, Maybe and Decline](docs/screenshots/invitation.png) Answer invitations in place |
+| ![Writing a reply](docs/screenshots/compose.png) Write with templates, pictures and drafts that save themselves | ![Totals of trackers, links and images dealt with](docs/screenshots/privacy.png) See what has been kept out |
+
+![The dark theme, with an HTML newsletter recoloured to match](docs/screenshots/dark.png)
+
+Screenshots show sample mail.
 
 ## What it does
 

@@ -41,6 +41,17 @@ jobs:
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Without the key the installers build for several minutes and then fail at the very end.
+      - name: Check the update signing key is set
+        if: steps.plan.outputs.release == 'true'
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::The repository secret TAURI_SIGNING_PRIVATE_KEY is not set. Add it under Settings > Secrets and variables > Actions, then re-run this workflow."
+            exit 1
+          fi
+
       # Fails the run when CHANGELOG.md has no section for this version, so a release can
       # never go out without its "what's new".
       - name: Release notes from the changelog
@@ -61,8 +72,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${{ steps.plan.outputs.version }}"
-          gh release create "v$version" --draft --target "$GITHUB_SHA" --title "Relay Inbox $version" --notes-file notes.md
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"v$version\") | .id" | head -n 1)
+          find_draft() { gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"v$version\" and .draft) | .id" | head -n 1; }
+          # An earlier run that failed part-way leaves its draft behind. Reuse it instead of piling up copies.
+          id=$(find_draft)
+          if [ -z "$id" ]; then
+            gh release create "v$version" --draft --target "$GITHUB_SHA" --title "Relay Inbox $version" --notes-file notes.md
+            id=$(find_draft)
+          else
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f target_commitish="$GITHUB_SHA" -F body=@notes.md > /dev/null
+          fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
