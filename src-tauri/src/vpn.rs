@@ -133,6 +133,10 @@ pub async fn start(config: WgConfig) -> Result<Tunnel> {
     // keeps the tunnel responsive for the short bursts a mail app produces.
     let mut options = tokio_wireguard::interface::Options::default();
     options.poll_interval = Duration::from_millis(10);
+    // The default receive window (64 KB) caps a download at well under a megabyte a second
+    // over an ordinary internet path. A larger one lets pages and pictures come in quickly.
+    options.tcp.recv_buffer_size = 512 * 1024;
+    options.tcp.send_buffer_size = 64 * 1024;
     let interface = Interface::new_with(wg, options).map_err(|e| Error::msg(format!("The tunnel could not be started: {e}")))?;
     let mut dns = config.dns.clone();
     if !has_v4 {
@@ -368,8 +372,11 @@ mod tests {
             .spawn()
             .unwrap());
         tokio::time::sleep(Duration::from_millis(500)).await;
+        // RELAYINBOX_TEST_WG_VIA names a port where a relay adds delay before the exit server,
+        // to measure the tunnel over something like a real internet path.
+        let port = std::env::var("RELAYINBOX_TEST_WG_VIA").unwrap_or_else(|_| "51998".into());
         let text = format!(
-            "[Interface]\nPrivateKey = {}\nAddress = 10.0.2.15/32\nDNS = 10.0.2.3\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 127.0.0.1:51998\n",
+            "[Interface]\nPrivateKey = {}\nAddress = 10.0.2.15/32\nDNS = 10.0.2.3\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 127.0.0.1:{port}\n",
             b64.encode(client_private.to_bytes()),
             b64.encode(server_public.as_bytes())
         );

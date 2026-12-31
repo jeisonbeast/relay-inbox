@@ -119,6 +119,8 @@ export interface MessageDetail {
   /** Pictures were fetched through the proxy and are embedded; the window must not fetch any. */
   imagesProxied: boolean;
   imagesFailed: number;
+  /** Pictures still on their way through the proxy; ask again to get them. */
+  imagesPending?: number;
   invite: Invite | null;
 }
 

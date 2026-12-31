@@ -206,12 +206,16 @@ pub fn inspect(raw: &str) -> LinkReport {
 /// Follow a click-tracking link to find out where it really goes. This does contact the
 /// tracker (there is no other way), but sends no cookies, no referrer and a generic user agent,
 /// and stops before loading the destination page itself.
-pub fn resolve(raw: &str) -> Result<LinkReport> {
-    let client = reqwest::blocking::Client::builder()
+pub fn resolve(raw: &str, proxy: Option<&str>) -> Result<LinkReport> {
+    let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Mozilla/5.0")
-        .build()?;
+        .user_agent("Mozilla/5.0");
+    if let Some(proxy) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
+        let address = super::remote_images::normalise_proxy(proxy)?;
+        builder = builder.proxy(reqwest::Proxy::all(address).map_err(|e| Error::msg(format!("That proxy address is not valid: {e}")))?);
+    }
+    let client = builder.build()?;
 
     let mut current = Url::parse(raw.trim()).map_err(|_| Error::msg("That link is not a valid address."))?;
     let first_host = current.host_str().unwrap_or("").to_string();

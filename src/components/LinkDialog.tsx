@@ -43,7 +43,7 @@ export function LinkDialog() {
   const resolve = async () => {
     setResolving(true);
     try {
-      setReport(await api.resolveLink(report.cleaned));
+      setReport(await api.resolveLink(report.cleaned, activeProxy() || null));
     } catch (e) {
       toast(errorText(e), "error");
     } finally {

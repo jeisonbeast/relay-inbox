@@ -3,6 +3,18 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.5.2 — 2026-12-31
+
+More speed for pictures and links through the VPN.
+
+### Faster
+- **Pictures appear one by one as they arrive.** A message no longer waits for its slowest picture: what has arrived is shown after a couple of seconds at most, and the rest fill in.
+- Up to twelve pictures are fetched at the same time, and a picture that failed is not asked for again until you press "Try again".
+- The VPN accepts data in much larger pieces, which lifts the ceiling on download speed for pages and large pictures over an ordinary internet connection.
+
+### Fixed
+- Following a click-tracking link to see where it leads ("Find out where this goes") went out directly even with the VPN or a proxy on. It now goes through them like everything else.
+
 ## 0.5.1 — 2026-12-31
 
 A speed release.

@@ -232,6 +232,7 @@ pub fn detail(raw: &[u8], folder: &str, uid: u32, opts: Options) -> Result<Messa
         account: String::new(),
         images_proxied: false,
         images_failed: 0,
+        images_pending: 0,
         invite: calendar_text(&msg).and_then(|t| ics::parse(&t)),
         uid,
         folder: folder.to_string(),

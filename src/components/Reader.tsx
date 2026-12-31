@@ -356,6 +356,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const [images, setImages] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [fetchingPictures, setFetchingPictures] = useState(false);
+  const lastAttempt = useRef(0);
   const shownRef = useRef<MessageDetail | null>(null);
   shownRef.current = detail;
   const proxy = activeProxy(s);
@@ -382,9 +383,21 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
     const text = viaProxy && !already
       ? api.message(row.account, row.folder, row.uid, false, s.settings.cleanLinks, null).then(show)
       : Promise.resolve();
-    text
-      .then(() => api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy || null))
-      .then(show)
+    // "Try again" is the only thing that changes `attempt`, and it means: ask again for the
+    // pictures that failed.
+    const retry = attempt !== lastAttempt.current;
+    lastAttempt.current = attempt;
+    const load = async () => {
+      await text;
+      // Each answer carries the pictures that have arrived so far. Keep asking while some are
+      // still on their way, so the message fills in picture by picture.
+      for (let round = 0; live && round < 40; round++) {
+        const d = await api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy || null, retry && round === 0);
+        show(d);
+        if (!d.imagesPending) break;
+      }
+    };
+    load()
       .catch((e) => live && setError(errorText(e)))
       .finally(() => live && setFetchingPictures(false));
     return () => {
@@ -534,6 +547,12 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
               <span>Loading pictures through the {s.vpn.connected ? "VPN" : "proxy"}...</span>
             </div>
           )}
+          {fetchingPictures && detail.imagesLoaded && (detail.imagesPending ?? 0) > 0 && (
+            <div className="notice">
+              <ImageOff size={15} />
+              <span>{plural(detail.imagesPending ?? 0, "more picture")} on the way through the {s.vpn.connected ? "VPN" : "proxy"}...</span>
+            </div>
+          )}
           {!fetchingPictures && detail.privacy.blockedImages > 0 && !detail.imagesLoaded && (
             <div className="notice">
               <ImageOff size={15} />
@@ -553,7 +572,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
             </div>
           )}
 
-          {detail.imagesProxied && detail.imagesFailed > 0 && (
+          {detail.imagesProxied && detail.imagesFailed > 0 && !(detail.imagesPending ?? 0) && (
             <div className="notice">
               <ImageOff size={15} />
               <span>

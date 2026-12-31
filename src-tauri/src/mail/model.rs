@@ -197,6 +197,9 @@ pub struct MessageDetail {
     pub images_proxied: bool,
     /// Pictures the proxy could not fetch.
     pub images_failed: u32,
+    /// Pictures still being fetched through the proxy when this was put together.
+    #[serde(default)]
+    pub images_pending: u32,
     /// Present when the message carries a calendar invitation.
     pub invite: Option<Invite>,
 }

@@ -37,8 +37,8 @@ export const api = {
   searchServer: (account: string, folder: string, query: string) => call<MessageSummary[]>("search_server", { account, folder, query }),
   contacts: (account: string, query: string) => call<Contact[]>("contacts", { account, query }),
 
-  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null) =>
-    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy }),
+  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null, retry = false) =>
+    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy, waitMs: 2500, retry }),
   /** Resolves with the IP address the outside world sees through the proxy. */
   proxyTest: (proxy: string) => call<string>("proxy_test", { proxy }),
   vpnStatus: () => call<VpnStatus>("vpn_status"),
@@ -105,7 +105,7 @@ export const api = {
   setUnread: (count: number) => call<void>("set_unread", { count }),
 
   inspectLink: (url: string) => call<LinkReport>("inspect_link", { url }),
-  resolveLink: (url: string) => call<LinkReport>("resolve_link", { url }),
+  resolveLink: (url: string, proxy: string | null = null) => call<LinkReport>("resolve_link", { url, proxy }),
   openExternal: (url: string) => call<void>("open_external", { url }),
   unsubscribeOneClick: (url: string) => call<void>("unsubscribe_one_click", { url }),
   unsubscribeMailto: (account: string, from: string, mailto: string) => call<void>("unsubscribe_mailto", { account, from, mailto }),

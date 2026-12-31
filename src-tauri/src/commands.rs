@@ -461,7 +461,20 @@ fn raw_message(s: &AppState, account: &str, folder: &str, uid: u32) -> Result<Ve
 }
 
 #[tauri::command]
-pub async fn message(state: St<'_>, account: String, folder: String, uid: u32, load_images: bool, clean_links: bool, proxy: Option<String>) -> Result<MessageDetail> {
+#[allow(clippy::too_many_arguments)]
+pub async fn message(
+    state: St<'_>,
+    account: String,
+    folder: String,
+    uid: u32,
+    load_images: bool,
+    clean_links: bool,
+    proxy: Option<String>,
+    // How long to wait for pictures before answering with what has arrived.
+    wait_ms: Option<u64>,
+    // The person asked to try failed pictures again.
+    retry: Option<bool>,
+) -> Result<MessageDetail> {
     let s = state.inner().clone();
     blocking(move || {
         let first_open = s.store.body(&account, &folder, uid)?.is_none();
@@ -474,9 +487,11 @@ pub async fn message(state: St<'_>, account: String, folder: String, uid: u32, l
             detail.images_proxied = true;
             match remote_images::client(proxy) {
                 Ok(client) => {
-                    let inlined = remote_images::inline(&detail.html, &client);
+                    let wait = std::time::Duration::from_millis(wait_ms.unwrap_or(2500).min(10_000));
+                    let inlined = remote_images::inline(&detail.html, &client, wait, retry.unwrap_or(false));
                     detail.html = inlined.html;
                     detail.images_failed = inlined.failed;
+                    detail.images_pending = inlined.pending;
                 }
                 Err(_) => {
                     let blanked = remote_images::inline_with(&detail.html, |_| None);
@@ -1064,9 +1079,11 @@ pub fn inspect_link(url: String) -> LinkReport {
     links::inspect(&url)
 }
 
+/// Follow a click-tracking link to its destination. Goes through the VPN or proxy when one
+/// is given, like everything else the app fetches on the person's behalf.
 #[tauri::command]
-pub async fn resolve_link(url: String) -> Result<LinkReport> {
-    blocking(move || links::resolve(&url)).await
+pub async fn resolve_link(url: String, proxy: Option<String>) -> Result<LinkReport> {
+    blocking(move || links::resolve(&url, proxy.as_deref())).await
 }
 
 #[tauri::command]

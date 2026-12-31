@@ -100,6 +100,8 @@ pub struct Inlined {
     #[cfg_attr(not(test), allow(dead_code))]
     pub loaded: u32,
     pub failed: u32,
+    /// Pictures still on their way when the answer was put together. Ask again to get them.
+    pub pending: u32,
 }
 
 /// Replace every remote picture in sanitised HTML with whatever `get` returns for its address.
@@ -148,7 +150,7 @@ pub fn inline_with(html: &str, get: impl Fn(&str) -> Option<String> + Sync) -> I
         Some(data) => format!("url({data})"),
         None => "none".to_string(),
     });
-    Inlined { html: out.into_owned(), loaded, failed }
+    Inlined { html: out.into_owned(), loaded, failed, pending: 0 }
 }
 
 /// Pictures already fetched in this session, so opening a message again, or trying again
@@ -172,21 +174,98 @@ fn remember(url: &str, data: &str) {
     }
 }
 
-pub fn inline(html: &str, client: &reqwest::blocking::Client) -> Inlined {
-    // One slow or dead server must not hold a whole message hostage: after this long,
-    // whatever has not arrived is left blank and can be asked for again.
-    let deadline = std::time::Instant::now() + Duration::from_secs(25);
-    inline_with(html, |url| {
-        if let Some(found) = remembered(url) {
-            return Some(found);
+/// Which pictures are being fetched right now, and which recently failed.
+#[derive(Default)]
+struct Board {
+    flying: std::collections::HashSet<String>,
+    failed: HashMap<String, std::time::Instant>,
+    /// Fetches running at this moment, to keep the number in the air reasonable.
+    busy: usize,
+}
+
+static BOARD: std::sync::LazyLock<(parking_lot::Mutex<Board>, parking_lot::Condvar)> = std::sync::LazyLock::new(Default::default);
+const AT_ONCE: usize = 12;
+/// A picture that failed is not asked for again for this long, unless the person says so.
+const FAILED_FOR: Duration = Duration::from_secs(300);
+
+fn picture_urls(html: &str) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for caps in IMG_SRC.captures_iter(html).map(|c| c[2].to_string()).chain(CSS_URL.captures_iter(html).map(|c| c[1].to_string())) {
+        let url = unescape(&caps);
+        if !urls.contains(&url) {
+            urls.push(url);
         }
-        if std::time::Instant::now() >= deadline {
-            return None;
+    }
+    urls.truncate(MAX_IMAGES);
+    urls
+}
+
+/// Put in the pictures that are ready, and start fetching the rest without waiting for them
+/// beyond `wait`. Fetches carry on after this returns, so asking again a moment later finds
+/// more of them ready. That is what lets a message fill in picture by picture over a slow
+/// link instead of showing nothing until the slowest one is done.
+pub fn inline(html: &str, client: &reqwest::blocking::Client, wait: Duration, retry: bool) -> Inlined {
+    let client = client.clone();
+    inline_using(html, wait, retry, std::sync::Arc::new(move |url: &str| fetch(&client, url)))
+}
+
+type Fetcher = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn inline_using(html: &str, wait: Duration, retry: bool, fetcher: Fetcher) -> Inlined {
+    let urls = picture_urls(html);
+    let (lock, signal) = &*BOARD;
+    for url in &urls {
+        if remembered(url).is_some() {
+            continue;
         }
-        let data = fetch(client, url)?;
-        remember(url, &data);
-        Some(data)
-    })
+        {
+            let mut board = lock.lock();
+            if retry {
+                board.failed.remove(url);
+            }
+            if board.failed.get(url).is_some_and(|at| at.elapsed() < FAILED_FOR) || !board.flying.insert(url.clone()) {
+                continue;
+            }
+        }
+        let (fetcher, url) = (fetcher.clone(), url.clone());
+        std::thread::spawn(move || {
+            let (lock, signal) = &*BOARD;
+            {
+                let mut board = lock.lock();
+                while board.busy >= AT_ONCE {
+                    signal.wait(&mut board);
+                }
+                board.busy += 1;
+            }
+            let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(&url))).ok().flatten();
+            if let Some(data) = &data {
+                remember(&url, data);
+            }
+            let mut board = lock.lock();
+            board.busy -= 1;
+            board.flying.remove(&url);
+            if data.is_none() {
+                board.failed.insert(url, std::time::Instant::now());
+            }
+            signal.notify_all();
+        });
+    }
+
+    let deadline = std::time::Instant::now() + wait;
+    let pending = {
+        let mut board = lock.lock();
+        loop {
+            let left = urls.iter().filter(|u| board.flying.contains(*u)).count();
+            if left == 0 || std::time::Instant::now() >= deadline {
+                break left as u32;
+            }
+            signal.wait_until(&mut board, deadline);
+        }
+    };
+    let mut done = inline_with(html, remembered);
+    done.failed = done.failed.saturating_sub(pending);
+    done.pending = pending;
+    done
 }
 
 /// The address the outside world sees when going through the proxy, so the user can check that
@@ -284,6 +363,42 @@ mod tests {
     }
 
     /// A tiny web server on a free port, to prove pictures really are fetched and encoded.
+    #[test]
+    fn pictures_fill_in_as_they_arrive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let html = r#"<img src="https://fast.progress.test/a.png"><img src="https://slow.progress.test/b.png"><img src="https://dead.progress.test/c.png">"#;
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let fetcher: Fetcher = {
+            let asked = asked.clone();
+            std::sync::Arc::new(move |url: &str| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                if url.contains("slow.") {
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+                (!url.contains("dead.")).then(|| format!("data:image/png;base64,{}", if url.contains("fast.") { "FAST" } else { "SLOW" }))
+            })
+        };
+
+        // The first answer does not wait for the slow picture.
+        let began = std::time::Instant::now();
+        let first = inline_using(html, Duration::from_millis(250), false, fetcher.clone());
+        assert!(began.elapsed() < Duration::from_millis(600), "answered in {:?}", began.elapsed());
+        assert_eq!((first.loaded, first.pending, first.failed), (1, 1, 1));
+        assert!(first.html.contains("base64,FAST") && !first.html.contains("base64,SLOW"));
+        assert!(!first.html.contains("progress.test"), "nothing is left pointing at the sender");
+
+        // Asking again finds it, without fetching anything a second time.
+        let second = inline_using(html, Duration::from_secs(5), false, fetcher.clone());
+        assert_eq!((second.loaded, second.pending, second.failed), (2, 0, 1));
+        assert!(second.html.contains("base64,SLOW"));
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "each picture was asked for once, the dead one included");
+
+        // "Try again" asks only for the one that failed.
+        let third = inline_using(html, Duration::from_secs(5), true, fetcher);
+        assert_eq!((third.loaded, third.failed), (2, 1));
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
     #[test]
     fn fetched_pictures_are_remembered_for_the_session() {
         assert_eq!(remembered("https://cdn.example.org/unique-test-picture.png"), None);
