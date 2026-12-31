@@ -291,7 +291,9 @@ pub async fn folders(state: St<'_>, account: String) -> Result<Vec<Folder>> {
     let s = state.inner().clone();
     blocking(move || {
         let layout = s.account(&account)?.layout();
-        let folders = s.with_session(&account, Lane::Background, |sess| imapc::list_folders(sess, layout))?;
+        let folders = s.with_session(&account, Lane::Folders, |sess| imapc::list_folders(sess, layout))?;
+        // Remembered so the sidebar is there the moment the app opens next time.
+        let _ = s.store.set_setting(&format!("folders:{account}"), &serde_json::to_string(&folders).unwrap_or_default());
         if layout == crate::mail::model::Layout::Gmail {
             // Label chips are worked out from these, since Gmail's labels have no common prefix.
             let labels: Vec<(String, String)> = folders.iter().filter(|f| f.kind == "label").map(|f| (f.path.clone(), f.name.clone())).collect();
@@ -300,6 +302,13 @@ pub async fn folders(state: St<'_>, account: String) -> Result<Vec<Folder>> {
         Ok(folders)
     })
     .await
+}
+
+/// The folder list as it was last seen, without asking the server. Empty the first time.
+#[tauri::command]
+pub async fn folders_cached(state: St<'_>, account: String) -> Result<Vec<Folder>> {
+    let s = state.inner().clone();
+    blocking(move || Ok(s.store.setting(&format!("folders:{account}"))?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())).await
 }
 
 #[tauri::command]

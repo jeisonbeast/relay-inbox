@@ -379,12 +379,28 @@ mod tests {
         // By address and by name: the name is looked up on the far side of the tunnel.
         for url in ["http://127.0.0.1:8899/by-address", "http://localhost:8899/by-name"] {
             let proxy = proxy.clone();
+            let began = Instant::now();
             let body = tokio::task::spawn_blocking(move || {
                 reqwest::blocking::Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap()).timeout(Duration::from_secs(20)).build().unwrap().get(url).send().unwrap().text().unwrap()
             })
             .await
             .unwrap();
             assert!(body.contains("Served by the test proxy"), "{url}: {body}");
+            eprintln!("timing: {url} through the tunnel took {:?}", began.elapsed());
+        }
+
+        // A larger download, when a file server is offered: speed matters for pictures.
+        if let Ok(big) = std::env::var("RELAYINBOX_TEST_BIG") {
+            let proxy = proxy.clone();
+            let began = Instant::now();
+            let size = tokio::task::spawn_blocking(move || {
+                reqwest::blocking::Client::builder().proxy(reqwest::Proxy::all(&proxy).unwrap()).timeout(Duration::from_secs(60)).build().unwrap().get(big).send().unwrap().bytes().unwrap().len()
+            })
+            .await
+            .unwrap();
+            let secs = began.elapsed().as_secs_f64();
+            eprintln!("timing: {size} bytes through the tunnel in {secs:.2}s ({:.1} MB/s)", size as f64 / 1_000_000.0 / secs);
+            assert!(size > 1_000_000 && secs < 30.0);
         }
 
         // With the tunnel stopped the door is shut: nothing falls back to a direct connection.

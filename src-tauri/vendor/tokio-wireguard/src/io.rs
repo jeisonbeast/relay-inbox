@@ -59,7 +59,11 @@ impl<E: Evented> IO<E> {
     {
         let result = self.with(f);
         match result {
-            Ok(Poll::Ready(result)) => result,
+            Ok(Poll::Ready(result)) => {
+                // Relay Inbox change: data moved, so let the packet loop act on it at once.
+                self.interface.wake();
+                result
+            }
             Ok(Poll::Pending) => Err(Error::from(ErrorKind::WouldBlock)),
             Err(e) => Err(e),
         }
@@ -85,7 +89,10 @@ impl<E: Evented> IO<E> {
 
             match result {
                 Ok(Poll::Pending) => notified.await,
-                Ok(Poll::Ready(result)) => break result,
+                Ok(Poll::Ready(result)) => {
+                    self.interface.wake();
+                    break result;
+                }
                 Err(e) => break Err(e),
             }
         }
@@ -138,7 +145,12 @@ impl<E: Evented> IO<E> {
             poll
         });
         match result {
-            Ok(poll) => poll,
+            Ok(poll) => {
+                if poll.is_ready() {
+                    self.interface.wake();
+                }
+                poll
+            }
             Err(e) => Poll::Ready(Err(e)),
         }
     }

@@ -92,7 +92,7 @@ pub struct AccountInput {
     pub password: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Folder {
     /// Full IMAP path, e.g. "Folders/Receipts".

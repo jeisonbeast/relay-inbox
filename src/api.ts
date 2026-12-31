@@ -25,6 +25,7 @@ export const api = {
   saveAccount: (input: AccountInput) => call<Account>("account_save", { input }),
   deleteAccount: (account: string) => call<void>("account_delete", { account }),
 
+  foldersCached: (account: string) => call<Folder[]>("folders_cached", { account }),
   folders: (account: string) => call<Folder[]>("folders", { account }),
   createFolder: (account: string, kind: "folder" | "label", name: string) => call<string>("folder_create", { account, kind, name }),
   renameFolder: (account: string, path: string, name: string) => call<string>("folder_rename", { account, path, name }),

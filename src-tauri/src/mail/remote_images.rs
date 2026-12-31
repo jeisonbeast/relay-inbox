@@ -44,8 +44,8 @@ pub fn client(proxy: &str) -> Result<reqwest::blocking::Client> {
     let proxy = reqwest::Proxy::all(normalise_proxy(proxy)?).map_err(|e| Error::msg(format!("That proxy address is not valid: {e}")))?;
     Ok(reqwest::blocking::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::limited(4))
         // Look like any browser, send nothing that identifies this machine.
         .user_agent("Mozilla/5.0")
@@ -115,11 +115,11 @@ pub fn inline_with(html: &str, get: impl Fn(&str) -> Option<String> + Sync) -> I
     }
     let wanted: Vec<String> = urls.iter().take(MAX_IMAGES).cloned().collect();
 
-    // A handful at a time: quick enough for a newsletter, gentle on the proxy.
+    // Ten at a time: quick enough for a newsletter, gentle on the proxy.
     let fetched: HashMap<String, Option<String>> = std::thread::scope(|scope| {
         let get = &get;
         let handles: Vec<_> = wanted
-            .chunks(wanted.len().div_ceil(6).max(1))
+            .chunks(wanted.len().div_ceil(10).max(1))
             .map(|chunk| scope.spawn(move || chunk.iter().map(|u| (u.clone(), get(u))).collect::<Vec<_>>()))
             .collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
@@ -151,8 +151,42 @@ pub fn inline_with(html: &str, get: impl Fn(&str) -> Option<String> + Sync) -> I
     Inlined { html: out.into_owned(), loaded, failed }
 }
 
+/// Pictures already fetched in this session, so opening a message again, or trying again
+/// after some pictures failed, only asks for what is still missing. Kept in memory only.
+static FETCHED: std::sync::LazyLock<parking_lot::Mutex<(HashMap<String, String>, usize)>> = std::sync::LazyLock::new(Default::default);
+const KEEP_BYTES: usize = 48 * 1024 * 1024;
+
+fn remembered(url: &str) -> Option<String> {
+    FETCHED.lock().0.get(url).cloned()
+}
+
+fn remember(url: &str, data: &str) {
+    let mut kept = FETCHED.lock();
+    if kept.1 + data.len() > KEEP_BYTES {
+        // Simple and good enough: start over when full.
+        kept.0.clear();
+        kept.1 = 0;
+    }
+    if kept.0.insert(url.to_string(), data.to_string()).is_none() {
+        kept.1 += data.len();
+    }
+}
+
 pub fn inline(html: &str, client: &reqwest::blocking::Client) -> Inlined {
-    inline_with(html, |url| fetch(client, url))
+    // One slow or dead server must not hold a whole message hostage: after this long,
+    // whatever has not arrived is left blank and can be asked for again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    inline_with(html, |url| {
+        if let Some(found) = remembered(url) {
+            return Some(found);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let data = fetch(client, url)?;
+        remember(url, &data);
+        Some(data)
+    })
 }
 
 /// The address the outside world sees when going through the proxy, so the user can check that
@@ -250,6 +284,17 @@ mod tests {
     }
 
     /// A tiny web server on a free port, to prove pictures really are fetched and encoded.
+    #[test]
+    fn fetched_pictures_are_remembered_for_the_session() {
+        assert_eq!(remembered("https://cdn.example.org/unique-test-picture.png"), None);
+        remember("https://cdn.example.org/unique-test-picture.png", "data:image/png;base64,AAAA");
+        assert_eq!(remembered("https://cdn.example.org/unique-test-picture.png").as_deref(), Some("data:image/png;base64,AAAA"));
+        // Remembering the same picture twice does not count its size twice.
+        let before = FETCHED.lock().1;
+        remember("https://cdn.example.org/unique-test-picture.png", "data:image/png;base64,AAAA");
+        assert_eq!(FETCHED.lock().1, before);
+    }
+
     #[test]
     fn fetches_a_real_picture_and_refuses_other_things() {
         use std::io::{Read, Write};

@@ -17,6 +17,9 @@ pub enum Lane {
     Background,
     /// Housekeeping: Sent and label folders, kept fresh for conversations and label chips.
     Aux,
+    /// The folder list and its unread counts. On its own connection so that counting many
+    /// folders never holds up the message list.
+    Folders,
 }
 
 pub struct AppState {
@@ -79,7 +82,7 @@ impl AppState {
     /// go to sleep, so a dead connection is replaced once before giving up.
     pub fn with_session<T>(&self, id: &str, lane: Lane, f: impl Fn(&mut Session) -> Result<T>) -> Result<T> {
         let account = self.account(id)?;
-        let key = format!("{id}:{}", match lane { Lane::Ui => "ui", Lane::Background => "bg", Lane::Aux => "aux" });
+        let key = format!("{id}:{}", match lane { Lane::Ui => "ui", Lane::Background => "bg", Lane::Aux => "aux", Lane::Folders => "folders" });
         let slot = self.sessions.lock().entry(key).or_default().clone();
         let mut guard = slot.lock();
 

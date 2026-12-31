@@ -119,6 +119,8 @@ enum Message {
         result: oneshot::Sender<bool>,
     },
     Close,
+    /// Relay Inbox change: a socket was read from or written to, so there is work to do now.
+    Wake,
 }
 
 pin_project! {
@@ -306,9 +308,16 @@ impl Interface {
                         sockets.close();
                         poll.as_mut().reset(time::Instant::now());
                     }
+                    Select::Message(Message::Wake) => {
+                        poll.as_mut().reset(time::Instant::now());
+                    }
                     Select::Recv => {
                         if let Some(packet) = tunnel.recv().await {
                             device.enqueue_received(packet);
+                            // Relay Inbox change: handle the packet now. Without this it sat
+                            // in the queue until the next scheduled round, which could be a
+                            // second away and made every connection crawl.
+                            poll.as_mut().reset(time::Instant::now());
                         }
                     }
                     Select::Send => {
@@ -345,6 +354,12 @@ impl Interface {
             })
             .map_err(|_| Self::error())?;
         rx.await.map_err(|_| Self::error())
+    }
+
+    /// Relay Inbox change: ask the packet loop to run now instead of at its next scheduled
+    /// round, because a socket has new data to send or has made room to receive.
+    pub(crate) fn wake(&self) {
+        self.tx.send(Message::Wake).ok();
     }
 
     pub(crate) fn error() -> io::Error {

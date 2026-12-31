@@ -3,6 +3,20 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.5.1 — 2026-12-31
+
+A speed release.
+
+### Fixed
+- **The built-in VPN was about forty times slower than it should be.** Every connection through it waited up to a second at each step, so pictures timed out and showed "could not be loaded". A picture that took nearly two seconds now takes a twentieth of one.
+- **Messages no longer wait for their pictures.** With the VPN or a proxy on, the text shows at once and pictures are swapped in as they arrive.
+- "Try again" only fetches the pictures that are still missing, and pictures already fetched are remembered while the app is open.
+- A slow or dead picture server can hold a message for 25 seconds at most, not minutes.
+- **The folder list no longer holds up the message list.** Counting unread mail in every folder used the same connection as loading the list, so with many folders or labels everything queued behind it. It now has its own connection, asks for all counts in one request where the server allows it, and repeated requests are merged.
+- The sidebar appears at once at start, from what it showed last time.
+- Connecting to the mail server is quicker: the secure-connection setup is done once, not for every connection.
+- Sent and label folders are refreshed after the inbox is on screen, not at the same moment.
+
 ## 0.5.0 — 2026-12-31
 
 ### New

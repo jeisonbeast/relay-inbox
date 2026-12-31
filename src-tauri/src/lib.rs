@@ -81,6 +81,7 @@ pub fn run() {
             commands::account_save,
             commands::account_delete,
             commands::folders,
+            commands::folders_cached,
             commands::folder_create,
             commands::folder_rename,
             commands::folder_delete,

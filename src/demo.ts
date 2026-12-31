@@ -279,6 +279,7 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
       return null;
     case "privacy_stats":
       return { allTime: { trackers: 1284, links: 3907, images: 5120, unsubscribes: 41, messages: 2210 }, last30: { trackers: 212, links: 640, images: 811, unsubscribes: 6, messages: 388 } };
+    case "folders_cached": return [];
     case "outbox_count": return 0;
     case "vpn_status": return { ...vpn };
     case "vpn_connect":

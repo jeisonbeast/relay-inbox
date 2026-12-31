@@ -6,7 +6,7 @@ use super::store::Store;
 use crate::error::{Error, Result};
 use imap::types::{Fetch, Flag};
 use imap_proto::types::NameAttribute;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub type Session = imap::Session<imap::Connection>;
 
@@ -64,6 +64,23 @@ fn read_line(tcp: &mut std::net::TcpStream) -> Result<String> {
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
+/// Building a TLS connector loads the system's trusted certificates, which is slow enough to
+/// notice when several connections open at start. One of each kind is built and kept.
+fn connector(relaxed: bool) -> Result<native_tls::TlsConnector> {
+    static STRICT: std::sync::OnceLock<native_tls::TlsConnector> = std::sync::OnceLock::new();
+    static RELAXED: std::sync::OnceLock<native_tls::TlsConnector> = std::sync::OnceLock::new();
+    let slot = if relaxed { &RELAXED } else { &STRICT };
+    if let Some(found) = slot.get() {
+        return Ok(found.clone());
+    }
+    let built = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(relaxed)
+        .danger_accept_invalid_hostnames(relaxed)
+        .build()
+        .map_err(|e| Error::Imap(e.to_string()))?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
 /// Bridge serves a self-signed certificate on the loopback interface, so certificate checks are
 /// relaxed there and only there. Any other host gets normal verification.
 pub fn connect(account: &Account, password: &str) -> Result<Session> {
@@ -88,11 +105,7 @@ pub fn connect(account: &Account, password: &str) -> Result<Session> {
             }
         }
     }
-    let tls = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(is_local(host))
-        .danger_accept_invalid_hostnames(is_local(host))
-        .build()
-        .map_err(|e| Error::Imap(e.to_string()))?;
+    let tls = connector(is_local(host))?;
     let stream = tls.connect(host, tcp).map_err(|e| match e {
         native_tls::HandshakeError::Failure(e) => Error::Imap(format!("Could not set up a secure connection: {e}")),
         native_tls::HandshakeError::WouldBlock(_) => Error::BridgeOffline,
@@ -209,6 +222,30 @@ fn folder_counts(sess: &mut Session, path: &str) -> Result<(u32, u32)> {
     Ok((number(&STATUS_COUNTS.0), number(&STATUS_COUNTS.1)))
 }
 
+static LIST_STATUS: std::sync::LazyLock<regex::bytes::Regex> =
+    std::sync::LazyLock::new(|| regex::bytes::Regex::new(r#"(?m)^\* STATUS (?:"((?:[^"\\]|\\.)*)"|([^\s{(]+)) \(([^)]*)\)"#).unwrap());
+
+/// Counts for every folder in one request, on servers that can do that (LIST-STATUS). Asking
+/// folder by folder costs a round trip each, which adds up to seconds with many folders.
+fn all_counts(sess: &mut Session) -> HashMap<String, (u32, u32)> {
+    let mut out = HashMap::new();
+    let able = sess.capabilities().map(|c| c.has_str("LIST-STATUS")).unwrap_or(false);
+    if !able {
+        return out;
+    }
+    let Ok(reply) = sess.run_command_and_read_response("LIST \"\" \"*\" RETURN (STATUS (MESSAGES UNSEEN))") else { return out };
+    for caps in LIST_STATUS.captures_iter(&reply) {
+        let name = match (caps.get(1), caps.get(2)) {
+            (Some(quoted), _) => String::from_utf8_lossy(quoted.as_bytes()).replace("\\\"", "\"").replace("\\\\", "\\"),
+            (_, Some(atom)) => String::from_utf8_lossy(atom.as_bytes()).into_owned(),
+            _ => continue,
+        };
+        let number = |re: &regex::bytes::Regex| re.captures(&caps[3]).and_then(|c| std::str::from_utf8(&c[1]).ok()?.parse::<u32>().ok()).unwrap_or(0);
+        out.insert(name, (number(&STATUS_COUNTS.0), number(&STATUS_COUNTS.1)));
+    }
+    out
+}
+
 /// Drop notices the server sent on the side. Nothing reads them, and left alone they pile up
 /// for as long as the connection lives.
 pub fn drain(sess: &mut Session) {
@@ -241,13 +278,17 @@ pub fn list_folders(sess: &mut Session, layout: Layout) -> Result<Vec<Folder>> {
     // first come first served, so servers that list "Sent" before the real "\Sent" folder are
     // rare enough to live with.
 
+    let known = all_counts(sess);
     let mut folders = Vec::with_capacity(entries.len());
     for (path, kind, name) in entries {
         // A folder that fails STATUS still gets listed, just without counts.
-        let (total, unread) = match folder_counts(sess, &path) {
-            Ok(counts) => counts,
-            Err(Error::BridgeOffline) => return Err(Error::BridgeOffline),
-            Err(_) => (0, 0),
+        let (total, unread) = match known.get(&path) {
+            Some(counts) => *counts,
+            None => match folder_counts(sess, &path) {
+                Ok(counts) => counts,
+                Err(Error::BridgeOffline) => return Err(Error::BridgeOffline),
+                Err(_) => (0, 0),
+            },
         };
         folders.push(Folder { path, name, kind: kind.to_string(), total, unread });
     }
@@ -612,6 +653,39 @@ mod live {
         account.imap_port = 9;
         assert!(matches!(connect(&account, &pass), Err(Error::BridgeOffline)));
         assert!(started.elapsed() < std::time::Duration::from_secs(40), "took {:?}", started.elapsed());
+    }
+
+    /// The one-request counts must agree with asking folder by folder, names with spaces
+    /// included, and the timing lines show what each step of loading costs.
+    #[test]
+    #[ignore]
+    fn live_counts_in_one_request_match_and_timing() {
+        let Some((account, pass)) = account() else { return eprintln!("RELAYINBOX_TEST_USER not set, skipping") };
+        let t = std::time::Instant::now();
+        let mut sess = connect(&account, &pass).unwrap();
+        eprintln!("timing: connect and sign in        {:>8.1?}", t.elapsed());
+
+        let fast = all_counts(&mut sess);
+        assert!(!fast.is_empty(), "this server offers LIST-STATUS");
+        let t = std::time::Instant::now();
+        let folders = list_folders(&mut sess, Layout::Bridge).unwrap();
+        eprintln!("timing: folder list, {} folders    {:>8.1?}", folders.len(), t.elapsed());
+        assert!(folders.iter().any(|f| f.path.contains(' ')), "the test mailbox has a folder with a space in its name");
+        let t = std::time::Instant::now();
+        for f in &folders {
+            assert_eq!(folder_counts(&mut sess, &f.path).unwrap(), (f.total, f.unread), "{}", f.path);
+            assert!(fast.contains_key(&f.path), "{} was in the one-request answer", f.path);
+        }
+        eprintln!("timing: the same, one by one       {:>8.1?}", t.elapsed());
+
+        let store = Store::in_memory();
+        let t = std::time::Instant::now();
+        let out = sync_folder(&mut sess, &store, "t", "INBOX", 200).unwrap();
+        eprintln!("timing: first inbox sync, {} mails  {:>8.1?}", out.total, t.elapsed());
+        let t = std::time::Instant::now();
+        sync_folder(&mut sess, &store, "t", "INBOX", 200).unwrap();
+        eprintln!("timing: inbox sync again           {:>8.1?}", t.elapsed());
+        let _ = sess.logout();
     }
 
     /// The same server treated as an ordinary provider instead of Bridge.

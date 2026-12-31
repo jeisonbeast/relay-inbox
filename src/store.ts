@@ -152,6 +152,9 @@ const byDate = (a: Row, b: Row) => b.date - a.date || b.uid - a.uid;
 /** Pop-out windows know about one account only, so they leave the app-wide unread badge alone. */
 const isMainWindow = !new URLSearchParams(window.location.search).get("view");
 
+/** Folder-count requests in flight, by account. */
+const folderRefresh = new Map<string, { again: boolean; done: Promise<void> }>();
+
 export const useMail = create<State>((set, get) => {
   /** Guards against a slow response landing after the user has moved to another folder. */
   const viewKey = () => `${get().accountId}|${get().folderPath}`;
@@ -342,23 +345,49 @@ export const useMail = create<State>((set, get) => {
         accountId: id, folders: get().foldersBy[id] ?? [], messages: [], total: 0, detail: null, openKey: null, thread: [],
         selected: [], offline: null,
       });
-      void get().refreshFolders(id).then(() => get().syncBackground(id));
+      // The sidebar as it was last time, at once; the server's answer replaces it when it comes.
+      if (!get().foldersBy[id]) {
+        void api.foldersCached(id).then((cached) => {
+          if (cached.length && !get().foldersBy[id]) {
+            set((s) => ({ foldersBy: { ...s.foldersBy, [id]: cached }, ...(s.accountId === id ? { folders: cached } : {}) }));
+          }
+        }).catch(() => {});
+      }
+      // Sent and the label folders are housekeeping: they wait until the inbox is on screen.
+      void get().refreshFolders(id).then(() => window.setTimeout(() => void get().syncBackground(id), 4000));
       await get().openFolder("INBOX");
     },
 
     async refreshFolders(account) {
       const id = account ?? get().accountId;
       if (!id) return;
-      try {
-        const folders = await api.folders(id);
-        set((s) => ({
-          foldersBy: { ...s.foldersBy, [id]: folders },
-          ...(s.accountId === id ? { folders, offline: null } : {}),
-        }));
-        updateBadge();
-      } catch (e) {
-        if (get().accountId === id) set({ offline: errorText(e) });
+      // Many things ask for fresh counts (reading, moving, new mail). One request at a time
+      // per account is enough: callers that arrive meanwhile share one follow-up.
+      const busy = folderRefresh.get(id);
+      if (busy) {
+        busy.again = true;
+        return busy.done;
       }
+      const state: { again: boolean; done: Promise<void> } = { again: false, done: Promise.resolve() };
+      const run = async () => {
+        do {
+          state.again = false;
+          try {
+            const folders = await api.folders(id);
+            set((s) => ({
+              foldersBy: { ...s.foldersBy, [id]: folders },
+              ...(s.accountId === id ? { folders, offline: null } : {}),
+            }));
+            updateBadge();
+          } catch (e) {
+            if (get().accountId === id && !get().messages.length) set({ offline: errorText(e) });
+          }
+        } while (state.again);
+        folderRefresh.delete(id);
+      };
+      state.done = run();
+      folderRefresh.set(id, state);
+      return state.done;
     },
 
     async openFolder(path) {
@@ -409,7 +438,7 @@ export const useMail = create<State>((set, get) => {
       if (!wanted.length) return;
       const key = viewKey();
       try {
-        await api.syncBackground(id, wanted, 300);
+        await api.syncBackground(id, wanted, 150);
         // Pick up label chips for what is on screen.
         if (viewKey() === key && !get().syncing) {
           const cached = await loadCached();

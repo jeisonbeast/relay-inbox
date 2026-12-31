@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -355,6 +355,9 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const trusted = s.settings.trustedSenders.includes(sender);
   const [images, setImages] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [fetchingPictures, setFetchingPictures] = useState(false);
+  const shownRef = useRef<MessageDetail | null>(null);
+  shownRef.current = detail;
   const proxy = activeProxy(s);
   const loadImages = images ?? (!s.settings.blockImages || trusted || (!!proxy && s.settings.proxyAutoLoad));
   const setFocusDetail = s.setDetail;
@@ -363,13 +366,27 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
     if (!expanded) return;
     let live = true;
     setError("");
-    api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy || null)
-      .then((d) => {
-        if (!live) return;
-        setDetail(d);
-        if (focus) setFocusDetail(d);
-      })
-      .catch((e) => live && setError(errorText(e)));
+    const show = (d: MessageDetail) => {
+      if (!live) return;
+      setDetail(d);
+      if (focus) setFocusDetail(d);
+    };
+    const viaProxy = loadImages && !!proxy;
+    setFetchingPictures(viaProxy);
+    // When this message is already on screen (trying again for missing pictures), keep what
+    // is shown instead of blanking the pictures that did arrive.
+    const shown = shownRef.current;
+    const already = !!shown && shown.uid === row.uid && shown.folder === row.folder && shown.account === row.account;
+    // Pictures that come through the VPN or a proxy take a moment. The words do not have to
+    // wait for them: show the message first, then swap the pictures in when they arrive.
+    const text = viaProxy && !already
+      ? api.message(row.account, row.folder, row.uid, false, s.settings.cleanLinks, null).then(show)
+      : Promise.resolve();
+    text
+      .then(() => api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy || null))
+      .then(show)
+      .catch((e) => live && setError(errorText(e)))
+      .finally(() => live && setFetchingPictures(false));
     return () => {
       live = false;
     };
@@ -511,7 +528,13 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
 
           {detail.invite && <InviteCard detail={detail} />}
 
-          {detail.privacy.blockedImages > 0 && !detail.imagesLoaded && (
+          {fetchingPictures && detail.privacy.blockedImages > 0 && !detail.imagesLoaded && (
+            <div className="notice">
+              <ImageOff size={15} />
+              <span>Loading pictures through the {s.vpn.connected ? "VPN" : "proxy"}...</span>
+            </div>
+          )}
+          {!fetchingPictures && detail.privacy.blockedImages > 0 && !detail.imagesLoaded && (
             <div className="notice">
               <ImageOff size={15} />
               <span>Remote images are hidden to protect your privacy.</span>
@@ -534,9 +557,9 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
             <div className="notice">
               <ImageOff size={15} />
               <span>
-                {plural(detail.imagesFailed, "image")} could not be loaded through the proxy. Nothing was fetched directly.
+                {plural(detail.imagesFailed, "picture")} did not arrive through the {s.vpn.connected ? "VPN" : "proxy"}. Nothing was fetched any other way.
               </span>
-              <button type="button" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+              <button type="button" disabled={fetchingPictures} onClick={() => setAttempt((n) => n + 1)}>{fetchingPictures ? "Trying..." : "Try again"}</button>
             </div>
           )}
 
