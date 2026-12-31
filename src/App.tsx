@@ -54,6 +54,7 @@ async function checkMail(only?: string) {
         fresh = screenFresh.filter((r) => r.account === account.id);
       } else {
         const res = await api.sync(account.id, "INBOX", 100);
+        void api.prefetchBodies(account.id, "INBOX", 60).catch(() => undefined);
         fresh = res.messages.filter((m) => res.newUids.includes(m.uid));
         const unwanted = fresh.filter((m) => blocked.has(m.from.email.toLowerCase()));
         const spam = folderByKind(s.foldersBy[account.id], "spam");

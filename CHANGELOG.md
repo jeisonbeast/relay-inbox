@@ -3,6 +3,22 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.5.3 — 2026-12-31
+
+Messages open at once.
+
+### Faster
+- **Messages are downloaded before you open them.** Until now only the list was kept on your computer, and each message was fetched from the server the first time you clicked it. The newest 200 messages of the folder you are in (and your recent sent mail) are now downloaded in the background right after the list, so opening one needs no trip to the server.
+- **The messages you are likely to read next are prepared ahead**: the top of the list, the ones beside the message you have open, and the one the pointer rests on. Clicking shows them straight away, with no loading state in between.
+- A message you have already looked at reappears instantly when you go back to it.
+- The same message filed in several places (a label and All Mail, for example) is downloaded once.
+- Downloading ahead uses its own connection, so it never holds up opening, moving or marking mail.
+
+### Good to know
+- Preparing a message ahead never contacts the sender: no pictures are fetched and nothing counts as read until you really open it.
+- Messages over 4 MB are still fetched when opened. Downloaded messages are kept up to 1 GB in total; past that the oldest are dropped and fetched again if needed. "Clear cache" in Settings removes them all.
+- Messages that were downloaded can be read while the mail server or Proton Mail Bridge is unreachable.
+
 ## 0.5.2 — 2026-12-31
 
 More speed for pictures and links through the VPN.

@@ -452,10 +452,18 @@ pub async fn contacts(state: St<'_>, account: String, query: String) -> Result<V
 // ---------- reading ----------
 
 fn raw_message(s: &AppState, account: &str, folder: &str, uid: u32) -> Result<Vec<u8>> {
+    raw_message_on(s, account, folder, uid, Lane::Ui)
+}
+
+fn raw_message_on(s: &AppState, account: &str, folder: &str, uid: u32, lane: Lane) -> Result<Vec<u8>> {
     if let Some(raw) = s.store.body(account, folder, uid)? {
         return Ok(raw);
     }
-    let raw = s.with_session(account, Lane::Ui, |sess| imapc::fetch_raw(sess, folder, uid))?;
+    if let Some(raw) = s.store.body_elsewhere(account, folder, uid)? {
+        s.store.put_body(account, folder, uid, &raw)?;
+        return Ok(raw);
+    }
+    let raw = s.with_session(account, lane, |sess| imapc::fetch_raw(sess, folder, uid))?;
     s.store.put_body(account, folder, uid, &raw)?;
     Ok(raw)
 }
@@ -474,11 +482,15 @@ pub async fn message(
     wait_ms: Option<u64>,
     // The person asked to try failed pictures again.
     retry: Option<bool>,
+    // Getting a message ready before it is opened: it does not count as read, and it never
+    // takes the connection that opening a message uses.
+    peek: Option<bool>,
 ) -> Result<MessageDetail> {
     let s = state.inner().clone();
     blocking(move || {
-        let first_open = s.store.body(&account, &folder, uid)?.is_none();
-        let raw = raw_message(&s, &account, &folder, uid)?;
+        let peek = peek.unwrap_or(false);
+        let raw = raw_message_on(&s, &account, &folder, uid, if peek { Lane::Bodies } else { Lane::Ui })?;
+        let first_open = !peek && s.store.mark_opened(&account, &folder, uid)?;
         let mut detail = parse::detail(&raw, &folder, uid, Options { load_images, clean_links })?;
         detail.account = account;
         if let Some(proxy) = proxy.as_deref().map(str::trim).filter(|p| !p.is_empty() && load_images) {
@@ -508,6 +520,63 @@ pub async fn message(
         Ok(detail)
     })
     .await
+}
+
+/// A message that was prepared ahead has now really been read. Counts what was blocked in
+/// it, the first time only.
+#[tauri::command]
+pub async fn message_opened(state: St<'_>, account: String, folder: String, uid: u32, clean_links: bool) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        if !s.store.mark_opened(&account, &folder, uid)? {
+            return Ok(());
+        }
+        if let Some(raw) = s.store.body(&account, &folder, uid)? {
+            let p = parse::detail(&raw, &folder, uid, Options { load_images: false, clean_links })?.privacy;
+            let _ = s.store.add_privacy(p.trackers.len() as u32, p.cleaned_links, p.blocked_images, 0, 1);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Bodies larger than this are fetched when opened, not ahead of time.
+const PREFETCH_MAX_BYTES: u32 = 4 * 1024 * 1024;
+/// Total room for downloaded bodies before the oldest are dropped.
+const BODY_CACHE_BYTES: i64 = 1024 * 1024 * 1024;
+
+/// Download the bodies of the newest messages in a folder, so that opening one of them needs
+/// no trip to the server. Runs on its own connection and in small batches, so it never holds
+/// up reading. Returns how many were downloaded.
+fn prefetch(s: &AppState, account: &str, folder: &str, limit: u32) -> Result<u32> {
+    let wanted = s.store.uids_without_body(account, folder, limit.min(500), PREFETCH_MAX_BYTES)?;
+    let mut done = 0u32;
+    for batch in wanted.chunks(8) {
+        let mut ask = Vec::new();
+        for uid in batch {
+            match s.store.body_elsewhere(account, folder, *uid)? {
+                Some(raw) => {
+                    s.store.put_body(account, folder, *uid, &raw)?;
+                    done += 1;
+                }
+                None => ask.push(*uid),
+            }
+        }
+        for (uid, raw) in s.with_session(account, Lane::Bodies, |sess| imapc::fetch_raw_many(sess, folder, &ask))? {
+            s.store.put_body(account, folder, uid, &raw)?;
+            done += 1;
+        }
+    }
+    if done > 0 {
+        s.store.prune_bodies(BODY_CACHE_BYTES)?;
+    }
+    Ok(done)
+}
+
+#[tauri::command]
+pub async fn prefetch_bodies(state: St<'_>, account: String, folder: String, limit: u32) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || prefetch(&s, &account, &folder, limit)).await
 }
 
 #[tauri::command]
@@ -1538,6 +1607,69 @@ mod tests {
         for name in ["invoice.pdf", "photo.jpg", "notes.txt", "report.docx", "sheet.xlsx", "archive.zip", "exe", "README", "song.mp3"] {
             assert!(!is_runnable(name), "{name}");
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_bodies_arrive_ahead_and_open_without_the_server() {
+        let (Ok(user), Ok(_)) = (std::env::var("RELAYINBOX_TEST_USER"), std::env::var("RELAYINBOX_TEST_PASS")) else {
+            return eprintln!("RELAYINBOX_TEST_USER not set, skipping");
+        };
+        let port: u16 = std::env::var("RELAYINBOX_TEST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(1143);
+        let s = AppState::new(crate::mail::store::Store::in_memory());
+        let mut account = Account {
+            id: "p".into(), name: "P".into(), display_name: "P".into(), username: user.clone(), host: "127.0.0.1".into(),
+            imap_port: port, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
+        };
+        s.store.save_account(&account).unwrap();
+
+        // A dozen messages, one of them a heavy newsletter.
+        let stamp = chrono::Utc::now().timestamp();
+        let block = "<table><tr><td style=\"padding:8px\"><a href=\"https://example.com/a?utm_source=x&id=1\">Read more</a><img src=\"https://example.com/p.png\" width=\"600\"><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p></td></tr></table>\r\n";
+        let heavy = block.repeat(800);
+        s.with_session("p", Lane::Ui, |sess| {
+            for i in 0..12 {
+                let body = if i == 0 { heavy.clone() } else { format!("<p>Message {i}</p>") };
+                let raw = format!("Subject: Ahead {stamp} {i}\r\nFrom: Sender <s@example.com>\r\nMessage-ID: <ahead{stamp}-{i}@selftest>\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{body}\r\n");
+                sess.append("INBOX", raw.as_bytes()).finish()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.with_session("p", Lane::Ui, |sess| imapc::sync_folder(sess, &s.store, "p", "INBOX", 50)).unwrap();
+        let uid_of = |i: usize| s.store.uids_by_message_id("p", "INBOX", &format!("ahead{stamp}-{i}@selftest")).unwrap()[0];
+
+        // The old way, for comparison: the body is fetched when the message is opened.
+        let t = std::time::Instant::now();
+        raw_message(&s, "p", "INBOX", uid_of(1)).unwrap();
+        eprintln!("opening a message that is not on this computer: {:?}", t.elapsed());
+
+        let t = std::time::Instant::now();
+        let got = prefetch(&s, "p", "INBOX", 50).unwrap();
+        eprintln!("downloaded {got} bodies ahead of time in {:?}", t.elapsed());
+        assert!(got >= 11);
+        assert!(s.store.uids_without_body("p", "INBOX", 50, PREFETCH_MAX_BYTES).unwrap().is_empty());
+        assert_eq!(prefetch(&s, "p", "INBOX", 50).unwrap(), 0, "nothing is downloaded twice");
+
+        // Cut the server off: everything must still open, from this computer alone.
+        account.imap_port = 9;
+        s.store.save_account(&account).unwrap();
+        s.drop_sessions("p");
+        for i in 0..12 {
+            let t = std::time::Instant::now();
+            let raw = raw_message(&s, "p", "INBOX", uid_of(i)).unwrap();
+            let read = t.elapsed();
+            let t = std::time::Instant::now();
+            let detail = parse::detail(&raw, "INBOX", uid_of(i), Options { load_images: false, clean_links: true }).unwrap();
+            if i < 2 {
+                eprintln!("message {i}: {} KB, read {:?}, prepared {:?}", raw.len() / 1024, read, t.elapsed());
+            }
+            assert!(detail.subject.starts_with("Ahead"));
+        }
+
+        // Downloading ahead is not reading: the first real open is still the first.
+        assert!(s.store.mark_opened("p", "INBOX", uid_of(3)).unwrap());
+        assert!(!s.store.mark_opened("p", "INBOX", uid_of(3)).unwrap());
     }
 
     #[test]

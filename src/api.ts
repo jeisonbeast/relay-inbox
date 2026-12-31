@@ -37,8 +37,12 @@ export const api = {
   searchServer: (account: string, folder: string, query: string) => call<MessageSummary[]>("search_server", { account, folder, query }),
   contacts: (account: string, query: string) => call<Contact[]>("contacts", { account, query }),
 
-  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null, retry = false) =>
-    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy, waitMs: 2500, retry }),
+  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null, retry = false, peek = false) =>
+    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy, waitMs: 2500, retry, peek }),
+  /** A message prepared ahead of time is now being read. */
+  messageOpened: (account: string, folder: string, uid: number, cleanLinks: boolean) => call<void>("message_opened", { account, folder, uid, cleanLinks }),
+  /** Download the newest bodies in a folder so opening them needs no network. Resolves with how many arrived. */
+  prefetchBodies: (account: string, folder: string, limit: number) => call<number>("prefetch_bodies", { account, folder, limit }),
   /** Resolves with the IP address the outside world sees through the proxy. */
   proxyTest: (proxy: string) => call<string>("proxy_test", { proxy }),
   vpnStatus: () => call<VpnStatus>("vpn_status"),

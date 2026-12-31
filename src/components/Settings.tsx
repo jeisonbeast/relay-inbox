@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { FileStack, Info, Palette, ShieldCheck, Trash2, Users, Workflow, X, ChevronRight } from "lucide-react";
+import { forgetLetters } from "../lib/letters";
 import { api, errorText, isTauri } from "../api";
 import logo from "../assets/logo.svg";
 import { activeProxy, useMail } from "../store";
@@ -509,6 +510,7 @@ function About() {
   const clear = async () => {
     try {
       await api.clearCache();
+      forgetLetters();
       setStats({ messages: 0, bytes: 0 });
       toast("Downloaded mail cleared. It will be fetched again from the server.", "ok");
       void useMail.getState().sync();

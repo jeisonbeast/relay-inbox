@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { warm } from "./lib/letters";
 import { api, errorText } from "./api";
 import { defaultSettings, mergeSettings } from "./types";
 import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, ScheduledMessage, Settings, VpnStatus } from "./types";
@@ -148,6 +149,34 @@ export function visibleConversations(s: Pick<State, "results" | "messages" | "fi
 }
 
 const byDate = (a: Row, b: Row) => b.date - a.date || b.uid - a.uid;
+
+const fetching = new Map<string, Promise<void>>();
+
+/**
+ * Bring the newest bodies of a folder onto this computer, then get the top of the list ready
+ * to show. One run per folder at a time; asking again while one is under way joins it.
+ */
+function prefetch(account: string, folder: string, limit: number): Promise<void> {
+  const key = `${account}\n${folder}`;
+  const running = fetching.get(key);
+  if (running) return running;
+  const run = api
+    .prefetchBodies(account, folder, limit)
+    .then(() => warmTop())
+    .catch(() => {
+      // Offline; they are fetched when opened instead.
+    })
+    .finally(() => fetching.delete(key));
+  fetching.set(key, run);
+  return run;
+}
+
+/** Prepare the conversations at the top of the list, so the first clicks are instant. */
+function warmTop() {
+  const s = useMail.getState();
+  if (s.results) return;
+  warm(visibleConversations(s).slice(0, 12).map((c) => c.newest), s.settings, activeProxy(s));
+}
 
 /** Pop-out windows know about one account only, so they leave the app-wide unread badge alone. */
 const isMainWindow = !new URLSearchParams(window.location.search).get("view");
@@ -398,7 +427,10 @@ export const useMail = create<State>((set, get) => {
       });
       const key = viewKey();
       const cached = await loadCached();
-      if (viewKey() === key) set({ messages: cached });
+      if (viewKey() === key) {
+        set({ messages: cached });
+        warmTop();
+      }
       await get().sync();
     },
 
@@ -415,6 +447,7 @@ export const useMail = create<State>((set, get) => {
           reanchor();
           await enforceBlocked();
         }
+        for (const v of sources) void prefetch(v.account, v.folder, 200);
         if (results.some((r) => r.rejected > 0)) {
           get().toast("A change made while offline was refused by the server. Any unsent message is in Drafts.", "error");
         }
@@ -439,6 +472,9 @@ export const useMail = create<State>((set, get) => {
       const key = viewKey();
       try {
         await api.syncBackground(id, wanted, 150);
+        // Replies live in Sent; have them ready for the conversations they belong to.
+        const sent = folders.find((f) => f.kind === "sent");
+        if (sent) void prefetch(id, sent.path, 60);
         // Pick up label chips for what is on screen.
         if (viewKey() === key && !get().syncing) {
           const cached = await loadCached();
@@ -464,6 +500,13 @@ export const useMail = create<State>((set, get) => {
       // Clicking the conversation that is already open must not throw away what is loaded.
       const same = get().openKey === key;
       set({ openKey: key, selected: conv.rows.map(rowKey), thread: same ? get().thread : [...conv.rows].reverse(), detail: same ? get().detail : null });
+
+      // Whatever is read next is most likely right beside this one.
+      {
+        const list = visibleConversations(get());
+        const at = list.findIndex((c) => c.key === key);
+        if (at >= 0) warm([at + 1, at - 1, at + 2, at + 3].map((i) => list[i]?.newest).filter((r): r is Row => !!r), settings, activeProxy(get()));
+      }
 
       const newest = conv.newest;
       const kind = folderKind(newest);

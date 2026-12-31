@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, CheckCheck, CloudOff, CornerUpLeft, MailOpen, Mail, Paperclip, RefreshCw, Search, Star, Trash2, X, WifiOff } from "lucide-react";
-import { useMail, visibleConversations } from "../store";
+import { useMail, visibleConversations, activeProxy } from "../store";
+import { warm } from "../lib/letters";
 import type { Filter } from "../store";
 import { displayName, listDate, plural } from "../lib/format";
 import { ALL_INBOXES, labelHue, rowKey } from "../lib/threads";
 import type { Conversation, Row } from "../lib/threads";
 import { Avatar, IconButton } from "./ui";
+
+let hoverTimer = 0;
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
@@ -62,6 +65,14 @@ function ConversationRow({ conv, index, showRecipient, accountName, onClick }: R
     <li
       className={`row${open ? " is-open" : ""}${picked ? " is-picked" : ""}${conv.unread ? " is-unread" : ""}`}
       onClick={(e) => onClick(e, index)}
+      onMouseEnter={() => {
+        // Resting the pointer on a conversation gets it ready, so the click shows it at once.
+        window.clearTimeout(hoverTimer);
+        hoverTimer = window.setTimeout(() => {
+          const all = useMail.getState();
+          warm([conv.newest], all.settings, activeProxy(all));
+        }, 70);
+      }}
       draggable
       onDragStart={(e) => {
         // Dragging a selected row takes the whole selection along.

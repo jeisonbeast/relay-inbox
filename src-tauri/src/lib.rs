@@ -93,6 +93,8 @@ pub fn run() {
             commands::search_server,
             commands::contacts,
             commands::message,
+            commands::prefetch_bodies,
+            commands::message_opened,
             commands::message_headers,
             commands::message_save_eml,
             commands::attachment_save,

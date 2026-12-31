@@ -227,7 +227,7 @@ function inspect(url: string): LinkReport {
 type Args = Record<string, any>;
 
 export async function handle(cmd: string, a: Args): Promise<unknown> {
-  await wait(cmd === "sync_folder" || cmd === "message" ? 180 : 20);
+  await wait(cmd === "sync_folder" || (cmd === "message" && !a.peek) ? 180 : 20);
   const pick = (uids: number[]) => store.filter((m) => uids.includes(m.uid));
   switch (cmd) {
     case "accounts_list": return accounts;
@@ -357,6 +357,8 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
       return null;
     case "cache_stats": return { messages: store.length, bytes: 4_812_000 };
     case "file_info": return [];
+    case "prefetch_bodies": return 0;
+    case "message_opened": return null;
     default: return null;
   }
 }

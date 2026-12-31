@@ -19,6 +19,7 @@ import type { MenuItem } from "./ui";
 import { LabelChip } from "./MessageList";
 import { MailFrame } from "./MailFrame";
 import { openLink } from "../lib/links";
+import { letterKey, noteOpened, ready, recall, remember } from "../lib/letters";
 import { WhenDialog } from "./WhenDialog";
 import { AlarmClock } from "lucide-react";
 
@@ -345,7 +346,6 @@ interface LetterProps {
 function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const s = useMail();
   const account = accountOf(s, row.account);
-  const [detail, setDetail] = useState<MessageDetail | null>(null);
   const [error, setError] = useState("");
   const [showPeople, setShowPeople] = useState(false);
   const [original, setOriginal] = useState(false);
@@ -357,10 +357,12 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const [attempt, setAttempt] = useState(0);
   const [fetchingPictures, setFetchingPictures] = useState(false);
   const lastAttempt = useRef(0);
-  const shownRef = useRef<MessageDetail | null>(null);
-  shownRef.current = detail;
   const proxy = activeProxy(s);
   const loadImages = images ?? (!s.settings.blockImages || trusted || (!!proxy && s.settings.proxyAutoLoad));
+  // A message that was prepared ahead is on screen with the first paint.
+  const [detail, setDetail] = useState<MessageDetail | null>(() => (expanded ? ready(row, s.settings, proxy, loadImages) : null));
+  const shownRef = useRef<MessageDetail | null>(null);
+  shownRef.current = detail;
   const setFocusDetail = s.setDetail;
 
   useEffect(() => {
@@ -373,28 +375,71 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
       if (focus) setFocusDetail(d);
     };
     const viaProxy = loadImages && !!proxy;
-    setFetchingPictures(viaProxy);
+    const clean = s.settings.cleanLinks;
+    // "Try again" is the only thing that changes `attempt`, and it means: ask again for the
+    // pictures that failed.
+    const retry = attempt !== lastAttempt.current;
+    lastAttempt.current = attempt;
+
+    if (!viaProxy) {
+      // Nothing to wait for but the message itself, and a prepared one is already here.
+      const key = letterKey(row, loadImages, clean, false);
+      const have = recall(key);
+      if (have) {
+        noteOpened(row, clean);
+        show(have);
+        setFetchingPictures(false);
+        return;
+      }
+      setFetchingPictures(false);
+      api
+        .message(row.account, row.folder, row.uid, loadImages, clean, null)
+        .then((d) => {
+          remember(key, d);
+          show(d);
+        })
+        .catch((e) => live && setError(errorText(e)));
+      return () => {
+        live = false;
+      };
+    }
+
+    const fullKey = letterKey(row, true, clean, true);
+    const full = retry ? null : recall(fullKey);
+    if (full) {
+      noteOpened(row, clean);
+      show(full);
+      setFetchingPictures(false);
+      return;
+    }
+    setFetchingPictures(true);
     // When this message is already on screen (trying again for missing pictures), keep what
     // is shown instead of blanking the pictures that did arrive.
     const shown = shownRef.current;
     const already = !!shown && shown.uid === row.uid && shown.folder === row.folder && shown.account === row.account;
     // Pictures that come through the VPN or a proxy take a moment. The words do not have to
     // wait for them: show the message first, then swap the pictures in when they arrive.
-    const text = viaProxy && !already
-      ? api.message(row.account, row.folder, row.uid, false, s.settings.cleanLinks, null).then(show)
-      : Promise.resolve();
-    // "Try again" is the only thing that changes `attempt`, and it means: ask again for the
-    // pictures that failed.
-    const retry = attempt !== lastAttempt.current;
-    lastAttempt.current = attempt;
+    const textKey = letterKey(row, false, clean, false);
+    const words = recall(textKey);
+    if (words) noteOpened(row, clean);
+    if (words && !already) show(words);
+    const text = words || already
+      ? Promise.resolve()
+      : api.message(row.account, row.folder, row.uid, false, clean, null).then((d) => {
+          remember(textKey, d);
+          show(d);
+        });
     const load = async () => {
       await text;
       // Each answer carries the pictures that have arrived so far. Keep asking while some are
       // still on their way, so the message fills in picture by picture.
       for (let round = 0; live && round < 40; round++) {
-        const d = await api.message(row.account, row.folder, row.uid, loadImages, s.settings.cleanLinks, proxy || null, retry && round === 0);
+        const d = await api.message(row.account, row.folder, row.uid, true, clean, proxy || null, retry && round === 0);
         show(d);
-        if (!d.imagesPending) break;
+        if (!d.imagesPending) {
+          if (!d.imagesFailed) remember(fullKey, d);
+          break;
+        }
       }
     };
     load()

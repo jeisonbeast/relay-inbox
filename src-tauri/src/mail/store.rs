@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_date ON messages (account, folder, date DESC);
 CREATE INDEX IF NOT EXISTS messages_by_sender ON messages (account, from_email);
+CREATE INDEX IF NOT EXISTS messages_by_message_id ON messages (account, message_id);
 CREATE TABLE IF NOT EXISTS bodies (
     account TEXT NOT NULL, folder TEXT NOT NULL, uid INTEGER NOT NULL,
     raw BLOB NOT NULL, stored_at INTEGER NOT NULL,
@@ -140,6 +141,12 @@ impl Store {
             conn.execute_batch("ALTER TABLE messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT '';")?;
         }
         // Databases created before 0.3.0 predate scheduled sending.
+        // Bodies are now downloaded before they are read, so "has this been read here" needs
+        // its own mark. Everything stored before this was stored by opening it.
+        let has_opened: bool = conn.prepare("SELECT 1 FROM pragma_table_info('bodies') WHERE name = 'opened'")?.exists([])?;
+        if !has_opened {
+            conn.execute_batch("ALTER TABLE bodies ADD COLUMN opened INTEGER NOT NULL DEFAULT 1;")?;
+        }
         let has_due: bool = conn.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'not_before'")?.exists([])?;
         if !has_due {
             conn.execute_batch("ALTER TABLE outbox ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0;")?;
@@ -417,6 +424,57 @@ impl Store {
 
     // ---- bodies ----
 
+    /// Note that a message has been read on this computer. True the first time only.
+    pub fn mark_opened(&self, account: &str, folder: &str, uid: u32) -> Result<bool> {
+        let changed = self.conn.lock().execute(
+            "UPDATE bodies SET opened = 1 WHERE account = ?1 AND folder = ?2 AND uid = ?3 AND opened = 0",
+            params![account, folder, uid],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The newest messages in a folder whose bodies are not on this computer yet, skipping
+    /// ones too large to be worth downloading before anyone asks for them.
+    pub fn uids_without_body(&self, account: &str, folder: &str, limit: u32, max_size: u32) -> Result<Vec<u32>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.uid FROM messages m LEFT JOIN bodies b ON b.account = m.account AND b.folder = m.folder AND b.uid = m.uid
+             WHERE m.account = ?1 AND m.folder = ?2 AND b.uid IS NULL AND m.size <= ?3 ORDER BY m.date DESC, m.uid DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![account, folder, max_size, limit], |r| r.get::<_, u32>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// The same message already downloaded from another folder (a copy in All Mail or under a
+    /// label). Saves fetching it a second time.
+    pub fn body_elsewhere(&self, account: &str, folder: &str, uid: u32) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row(
+                "SELECT b.raw FROM messages me
+                 JOIN messages other ON other.account = me.account AND other.message_id = me.message_id AND NOT (other.folder = me.folder AND other.uid = me.uid)
+                 JOIN bodies b ON b.account = other.account AND b.folder = other.folder AND b.uid = other.uid
+                 WHERE me.account = ?1 AND me.folder = ?2 AND me.uid = ?3 AND me.message_id != '' AND other.size = me.size LIMIT 1",
+                params![account, folder, uid],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Keep downloaded bodies under a size limit by dropping the ones stored longest ago.
+    pub fn prune_bodies(&self, max_bytes: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        for _ in 0..50 {
+            let bytes: i64 = conn.query_row("SELECT COALESCE(SUM(LENGTH(raw)), 0) FROM bodies", [], |r| r.get(0))?;
+            if bytes <= max_bytes {
+                break;
+            }
+            conn.execute("DELETE FROM bodies WHERE rowid IN (SELECT rowid FROM bodies ORDER BY stored_at LIMIT 200)", [])?;
+        }
+        Ok(())
+    }
+
+
     pub fn body(&self, account: &str, folder: &str, uid: u32) -> Result<Option<Vec<u8>>> {
         let conn = self.conn.lock();
         Ok(conn
@@ -427,7 +485,7 @@ impl Store {
     pub fn put_body(&self, account: &str, folder: &str, uid: u32, raw: &[u8]) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         self.conn.lock().execute(
-            "INSERT OR REPLACE INTO bodies (account, folder, uid, raw, stored_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO bodies (account, folder, uid, raw, stored_at, opened) VALUES (?1, ?2, ?3, ?4, ?5, 0)",
             params![account, folder, uid, raw, now],
         )?;
         Ok(())
@@ -649,6 +707,38 @@ mod tests {
         assert!(s.by_uids("a", "INBOX", &[1]).unwrap()[0].seen);
         s.remove("a", "INBOX", &[2]).unwrap();
         assert_eq!(s.known_uids("a", "INBOX").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bodies_downloaded_ahead() {
+        let s = Store::in_memory();
+        let mut big = msg("INBOX", 3, "big", 30);
+        big.size = 9_000_000;
+        // The same message filed under a label as well.
+        let mut copy = msg("Labels/Work", 7, "new", 20);
+        copy.message_id = "<2@x>".into();
+        s.upsert("a", &[msg("INBOX", 1, "old", 10), msg("INBOX", 2, "new", 20), big, copy]).unwrap();
+
+        // Newest first, and nothing too large to be worth fetching unasked.
+        assert_eq!(s.uids_without_body("a", "INBOX", 10, 4_000_000).unwrap(), vec![2, 1]);
+        assert_eq!(s.uids_without_body("a", "INBOX", 1, 4_000_000).unwrap(), vec![2]);
+
+        s.put_body("a", "INBOX", 2, b"raw two").unwrap();
+        assert_eq!(s.uids_without_body("a", "INBOX", 10, 4_000_000).unwrap(), vec![1]);
+        assert_eq!(s.body_elsewhere("a", "Labels/Work", 7).unwrap().as_deref(), Some(&b"raw two"[..]), "a copy in another folder is reused");
+        assert!(s.body_elsewhere("a", "INBOX", 1).unwrap().is_none());
+
+        // Having it on disk is not having read it.
+        assert!(s.mark_opened("a", "INBOX", 2).unwrap());
+        assert!(!s.mark_opened("a", "INBOX", 2).unwrap());
+        assert!(!s.mark_opened("a", "INBOX", 1).unwrap(), "nothing stored, nothing to mark");
+
+        // Over the limit, the ones stored longest ago go.
+        s.put_body("a", "INBOX", 1, &vec![0u8; 5000]).unwrap();
+        s.prune_bodies(1_000_000).unwrap();
+        assert!(s.body("a", "INBOX", 1).unwrap().is_some());
+        s.prune_bodies(100).unwrap();
+        assert!(s.body("a", "INBOX", 1).unwrap().is_none());
     }
 
     #[test]

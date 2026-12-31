@@ -386,6 +386,16 @@ pub fn fetch_raw(sess: &mut Session, folder: &str, uid: u32) -> Result<Vec<u8>> 
         .ok_or_else(|| Error::msg("This message is no longer on the server."))
 }
 
+/// Several whole messages in one request. Ones that are gone are simply missing from the answer.
+pub fn fetch_raw_many(sess: &mut Session, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
+    if uids.is_empty() {
+        return Ok(vec![]);
+    }
+    sess.examine(folder)?;
+    let fetched = sess.uid_fetch(uid_set(uids), "(UID BODY.PEEK[])")?;
+    Ok(fetched.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec()))).collect())
+}
+
 pub fn store_flag(sess: &mut Session, folder: &str, uids: &[u32], flag: &str, on: bool) -> Result<()> {
     sess.select(folder)?;
     let flag = match flag {
