@@ -1,0 +1,1037 @@
+//! The surface the UI talks to. Every command hops to a blocking thread because IMAP, SMTP and
+//! SQLite are all synchronous.
+
+use crate::error::{Error, Result};
+use crate::mail::model::*;
+use crate::mail::sanitize::Options;
+use crate::mail::smtp::FilePart;
+use crate::mail::{ics, imap_client as imapc, links, parse, smtp, unsubscribe};
+use crate::state::{AppState, Lane};
+use crate::watch;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+type St<'a> = State<'a, Arc<AppState>>;
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| Error::msg(format!("Background task failed: {e}")))?
+}
+
+// ---------- changes that can wait for Bridge ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRef {
+    folder: String,
+    uid: u32,
+}
+
+/// A change to the mailbox. When Bridge cannot be reached the change is applied to the local
+/// cache, written to the outbox and replayed as soon as the connection is back.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Pending {
+    Flag { folder: String, uids: Vec<u32>, flag: String, value: bool },
+    Move { folder: String, uids: Vec<u32>, dest: String },
+    Copy { folder: String, uids: Vec<u32>, dest: String },
+    Delete { folder: String, uids: Vec<u32> },
+    #[serde(rename_all = "camelCase")]
+    Send { outgoing: Box<Outgoing>, replied_to: Option<MessageRef>, draft: Option<MessageRef> },
+}
+
+fn apply_remote(s: &AppState, account: &str, p: &Pending) -> Result<()> {
+    match p {
+        Pending::Flag { folder, uids, flag, value } => s.with_session(account, Lane::Ui, |sess| imapc::store_flag(sess, folder, uids, flag, *value)),
+        Pending::Move { folder, uids, dest } => s.with_session(account, Lane::Ui, |sess| imapc::move_messages(sess, folder, uids, dest)),
+        Pending::Copy { folder, uids, dest } => s.with_session(account, Lane::Ui, |sess| imapc::copy_messages(sess, folder, uids, dest)),
+        Pending::Delete { folder, uids } => s.with_session(account, Lane::Ui, |sess| imapc::delete_messages(sess, folder, uids)),
+        Pending::Send { outgoing, replied_to, draft } => {
+            let acc = s.account(account)?;
+            let files = collect_files(s, account, &outgoing.attachments)?;
+            let message = smtp::build(&acc, outgoing, files, false)?;
+            smtp::send(&acc, &s.password(account)?, &message)?;
+
+            // The mail is out. Housekeeping below must not turn a successful send into an error.
+            if let Some(r) = replied_to {
+                let _ = s.store.set_flag(account, &r.folder, &[r.uid], "answered", true);
+                let _ = s.with_session(account, Lane::Ui, |sess| imapc::store_flag(sess, &r.folder, &[r.uid], "answered", true));
+            }
+            if let Some(d) = draft {
+                let _ = s.with_session(account, Lane::Ui, |sess| imapc::delete_messages(sess, &d.folder, &[d.uid]));
+                let _ = s.store.remove(account, &d.folder, &[d.uid]);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn apply_local(s: &AppState, account: &str, p: &Pending) -> Result<()> {
+    match p {
+        Pending::Flag { folder, uids, flag, value } => s.store.set_flag(account, folder, uids, flag, *value),
+        Pending::Move { folder, uids, .. } | Pending::Delete { folder, uids } => s.store.remove(account, folder, uids),
+        Pending::Copy { .. } | Pending::Send { .. } => Ok(()),
+    }
+}
+
+/// A queued message the server refused must not vanish: put it in Drafts so it can be fixed
+/// and sent again.
+fn rescue_to_drafts(s: &AppState, account: &str, outgoing: &Outgoing) -> Result<()> {
+    let acc = s.account(account)?;
+    let files = collect_files(s, account, &outgoing.attachments)?;
+    let bytes = smtp::build(&acc, outgoing, files, true)?.formatted();
+    s.with_session(account, Lane::Ui, |sess| {
+        let drafts = imapc::list_folders(sess)?
+            .into_iter()
+            .find(|f| f.kind == "drafts")
+            .ok_or_else(|| Error::msg("This account has no Drafts folder."))?;
+        imapc::append(sess, &drafts.path, &bytes, true)
+    })
+}
+
+/// Replay queued changes in the order they were made. Stops at the first sign Bridge is still
+/// away. A change the server rejects outright is dropped so it cannot block the ones behind
+/// it; a rejected message is moved to Drafts first. Returns (replayed, rejected).
+fn flush(s: &AppState, account: &str) -> Result<(u32, u32)> {
+    let (mut done, mut rejected) = (0, 0);
+    for (id, payload) in s.store.outbox(account)? {
+        let Ok(pending) = serde_json::from_str::<Pending>(&payload) else {
+            s.store.outbox_remove(id)?;
+            rejected += 1;
+            continue;
+        };
+        match apply_remote(s, account, &pending) {
+            Ok(()) => {
+                s.store.outbox_remove(id)?;
+                done += 1;
+            }
+            Err(Error::BridgeOffline) => return Err(Error::BridgeOffline),
+            Err(_) => {
+                if let Pending::Send { outgoing, .. } = &pending {
+                    // If even the rescue fails, leave it queued rather than lose the message.
+                    match rescue_to_drafts(s, account, outgoing) {
+                        Ok(()) => {}
+                        Err(Error::BridgeOffline) => return Err(Error::BridgeOffline),
+                        Err(_) => {
+                            rejected += 1;
+                            continue;
+                        }
+                    }
+                }
+                s.store.outbox_remove(id)?;
+                rejected += 1;
+            }
+        }
+    }
+    Ok((done, rejected))
+}
+
+/// Do it now, or queue it when Bridge is away. Returns true when it was queued.
+fn run_or_queue(s: &AppState, account: &str, p: Pending) -> Result<bool> {
+    // Earlier queued changes go first so things happen in the order the user did them.
+    let waiting = !s.store.outbox(account)?.is_empty();
+    let outcome = if waiting {
+        match flush(s, account) {
+            Ok(_) => apply_remote(s, account, &p),
+            Err(e) => Err(e),
+        }
+    } else {
+        apply_remote(s, account, &p)
+    };
+    match outcome {
+        Ok(()) => {
+            apply_local(s, account, &p)?;
+            Ok(false)
+        }
+        Err(Error::BridgeOffline) => {
+            apply_local(s, account, &p)?;
+            s.store.outbox_push(account, &serde_json::to_string(&p).map_err(|e| Error::msg(e.to_string()))?)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ---------- accounts ----------
+
+#[tauri::command]
+pub async fn accounts_list(state: St<'_>) -> Result<Vec<Account>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.accounts()).await
+}
+
+fn normalise(mut a: Account) -> Result<Account> {
+    a.username = a.username.trim().to_string();
+    a.host = a.host.trim().to_string();
+    a.addresses = a.addresses.iter().map(|x| x.trim().to_lowercase()).filter(|x| x.contains('@')).collect();
+    if a.addresses.is_empty() && a.username.contains('@') {
+        a.addresses.push(a.username.to_lowercase());
+    }
+    if a.addresses.is_empty() {
+        return Err(Error::msg("Add at least one email address for this account."));
+    }
+    if a.name.trim().is_empty() {
+        a.name = a.addresses[0].clone();
+    }
+    if a.host.is_empty() {
+        a.host = "127.0.0.1".into();
+    }
+    // Drop signatures for addresses that were removed, and empty ones.
+    let addresses = a.addresses.clone();
+    a.signatures = a
+        .signatures
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_lowercase(), v))
+        .filter(|(k, v)| addresses.contains(k) && !v.trim().is_empty())
+        .collect();
+    Ok(a)
+}
+
+/// Check the IMAP login without saving anything.
+#[tauri::command]
+pub async fn account_test(state: St<'_>, input: AccountInput) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let account = normalise(input.account)?;
+        let password = if input.password.is_empty() { s.password(&account.id)? } else { input.password };
+        let mut sess = imapc::connect(&account, &password)?;
+        let count = sess.list(Some(""), Some("*"))?.len() as u32;
+        let _ = sess.logout();
+        Ok(count)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn account_save(app: AppHandle, state: St<'_>, input: AccountInput) -> Result<Account> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let mut account = normalise(input.account)?;
+        let is_new = account.id.is_empty();
+        if is_new {
+            account.id = uuid::Uuid::new_v4().to_string();
+        }
+        if is_new && input.password.is_empty() {
+            return Err(Error::msg("Paste the Bridge password for this account."));
+        }
+        let password = if input.password.is_empty() { s.password(&account.id)? } else { input.password.trim().to_string() };
+
+        // Refuse to save settings that do not work.
+        let mut sess = imapc::connect(&account, &password)?;
+        let _ = sess.logout();
+
+        s.set_password(&account.id, &password)?;
+        s.store.save_account(&account)?;
+        s.drop_sessions(&account.id);
+        watch::start(&app, &s, &account.id);
+        Ok(account)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn account_delete(state: St<'_>, account: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        watch::stop(&s, &account);
+        s.drop_sessions(&account);
+        s.forget_password(&account);
+        s.store.delete_account(&account)
+    })
+    .await
+}
+
+// ---------- folders ----------
+
+#[tauri::command]
+pub async fn folders(state: St<'_>, account: String) -> Result<Vec<Folder>> {
+    let s = state.inner().clone();
+    blocking(move || s.with_session(&account, Lane::Background, imapc::list_folders)).await
+}
+
+#[tauri::command]
+pub async fn folder_create(state: St<'_>, account: String, kind: String, name: String) -> Result<String> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let name = name.trim().trim_matches('/').to_string();
+        if name.is_empty() {
+            return Err(Error::msg("Give it a name first."));
+        }
+        let prefix = if kind == "label" { "Labels" } else { "Folders" };
+        let path = imapc::encode_name(&format!("{prefix}/{name}"));
+        s.with_session(&account, Lane::Ui, |sess| imapc::create_mailbox(sess, &path))?;
+        Ok(path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn folder_rename(state: St<'_>, account: String, path: String, name: String) -> Result<String> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let decoded = imapc::decode_name(&path);
+        let parent = decoded.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+        let name = name.trim().trim_matches('/');
+        if name.is_empty() {
+            return Err(Error::msg("Give it a name first."));
+        }
+        let to = imapc::encode_name(&if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") });
+        s.with_session(&account, Lane::Ui, |sess| imapc::rename_mailbox(sess, &path, &to))?;
+        s.store.forget_folder(&account, &path)?;
+        Ok(to)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn folder_delete(state: St<'_>, account: String, path: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        s.with_session(&account, Lane::Ui, |sess| imapc::delete_mailbox(sess, &path))?;
+        s.store.forget_folder(&account, &path)
+    })
+    .await
+}
+
+// ---------- message lists ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    messages: Vec<MessageSummary>,
+    total: u32,
+    new_uids: Vec<u32>,
+    /// Changes made offline that the server refused when they were replayed just now.
+    rejected: u32,
+}
+
+/// What is already cached; returns immediately so the list is never empty while syncing.
+#[tauri::command]
+pub async fn messages_cached(state: St<'_>, account: String, folder: String, limit: u32) -> Result<Vec<MessageSummary>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.list(&account, &folder, limit)).await
+}
+
+#[tauri::command]
+pub async fn sync_folder(state: St<'_>, account: String, folder: String, limit: u32) -> Result<SyncResult> {
+    let s = state.inner().clone();
+    blocking(move || {
+        // Changes made offline have to reach the server before we believe what it tells us.
+        let (_, rejected) = flush(&s, &account)?;
+        let outcome = s.with_session(&account, Lane::Background, |sess| imapc::sync_folder(sess, &s.store, &account, &folder, limit))?;
+        Ok(SyncResult { messages: s.store.list(&account, &folder, limit)?, total: outcome.total, new_uids: outcome.new_uids, rejected })
+    })
+    .await
+}
+
+/// Keep folders that are not on screen fresh enough for conversations (Sent) and label chips
+/// (every label folder). Runs on its own connection.
+#[tauri::command]
+pub async fn sync_background(state: St<'_>, account: String, folders: Vec<String>, limit: u32) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        for folder in &folders {
+            // One odd folder should not stop the rest; only give up when Bridge itself is gone.
+            if let Err(Error::BridgeOffline) = s.with_session(&account, Lane::Aux, |sess| imapc::sync_folder(sess, &s.store, &account, folder, limit)) {
+                return Err(Error::BridgeOffline);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn thread(state: St<'_>, account: String, thread_id: String, folder: String, drafts_folder: Option<String>) -> Result<Vec<MessageSummary>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.thread(&account, &thread_id, &folder, drafts_folder.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn search_local(state: St<'_>, account: String, folder: Option<String>, query: String) -> Result<Vec<MessageSummary>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.search(&account, folder.as_deref(), query.trim(), 200)).await
+}
+
+#[tauri::command]
+pub async fn search_server(state: St<'_>, account: String, folder: String, query: String) -> Result<Vec<MessageSummary>> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let uids = s.with_session(&account, Lane::Ui, |sess| imapc::search(sess, &s.store, &account, &folder, &query))?;
+        let mut found = s.store.by_uids(&account, &folder, &uids)?;
+        found.sort_by_key(|m| std::cmp::Reverse(m.date));
+        Ok(found)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn contacts(state: St<'_>, account: String, query: String) -> Result<Vec<Contact>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.suggest(&account, query.trim(), 8)).await
+}
+
+// ---------- reading ----------
+
+fn raw_message(s: &AppState, account: &str, folder: &str, uid: u32) -> Result<Vec<u8>> {
+    if let Some(raw) = s.store.body(account, folder, uid)? {
+        return Ok(raw);
+    }
+    let raw = s.with_session(account, Lane::Ui, |sess| imapc::fetch_raw(sess, folder, uid))?;
+    s.store.put_body(account, folder, uid, &raw)?;
+    Ok(raw)
+}
+
+#[tauri::command]
+pub async fn message(state: St<'_>, account: String, folder: String, uid: u32, load_images: bool, clean_links: bool) -> Result<MessageDetail> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let first_open = s.store.body(&account, &folder, uid)?.is_none();
+        let raw = raw_message(&s, &account, &folder, uid)?;
+        let mut detail = parse::detail(&raw, &folder, uid, Options { load_images, clean_links })?;
+        detail.account = account;
+        if first_open {
+            // Count what was blocked once per message, the first time it is read.
+            let p = &detail.privacy;
+            let _ = s.store.add_privacy(p.trackers.len() as u32, p.cleaned_links, p.blocked_images, 0, 1);
+        }
+        Ok(detail)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn message_headers(state: St<'_>, account: String, folder: String, uid: u32) -> Result<String> {
+    let s = state.inner().clone();
+    blocking(move || Ok(parse::raw_headers(&raw_message(&s, &account, &folder, uid)?))).await
+}
+
+/// Save the message exactly as it arrived (.eml), openable in any mail program.
+#[tauri::command]
+pub async fn message_save_eml(state: St<'_>, account: String, folder: String, uid: u32, path: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        std::fs::write(path, raw_message(&s, &account, &folder, uid)?)?;
+        Ok(())
+    })
+    .await
+}
+
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() { "attachment".into() } else { cleaned }
+}
+
+#[tauri::command]
+pub async fn attachment_save(state: St<'_>, account: String, folder: String, uid: u32, index: usize, path: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let data = parse::attachment(&raw_message(&s, &account, &folder, uid)?, index)?;
+        std::fs::write(path, data.bytes)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Write the attachment to a temp folder and hand it to the system's default app.
+#[tauri::command]
+pub async fn attachment_open(app: AppHandle, state: St<'_>, account: String, folder: String, uid: u32, index: usize) -> Result<()> {
+    let s = state.inner().clone();
+    let path: PathBuf = blocking(move || {
+        let data = parse::attachment(&raw_message(&s, &account, &folder, uid)?, index)?;
+        let dir = std::env::temp_dir().join("RelayInbox").join(format!("{uid}-{index}"));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(safe_file_name(&data.name));
+        std::fs::write(&path, data.bytes)?;
+        Ok(path)
+    })
+    .await?;
+    app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|e| Error::msg(format!("Could not open the file: {e}")))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPayload {
+    name: String,
+    mime: String,
+    base64: String,
+}
+
+/// The attachment's bytes for the built-in preview.
+#[tauri::command]
+pub async fn attachment_data(state: St<'_>, account: String, folder: String, uid: u32, index: usize) -> Result<AttachmentPayload> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let data = parse::attachment(&raw_message(&s, &account, &folder, uid)?, index)?;
+        if data.bytes.len() > 40 * 1024 * 1024 {
+            return Err(Error::msg("This file is too large to preview. Open or save it instead."));
+        }
+        Ok(AttachmentPayload { name: data.name, mime: data.mime, base64: base64::engine::general_purpose::STANDARD.encode(data.bytes) })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn print_window(window: tauri::WebviewWindow) -> Result<()> {
+    window.print().map_err(|e| Error::msg(format!("Could not open the print dialog: {e}")))
+}
+
+// ---------- actions ----------
+
+#[tauri::command]
+pub async fn set_flag(state: St<'_>, account: String, folder: String, uids: Vec<u32>, flag: String, value: bool) -> Result<bool> {
+    let s = state.inner().clone();
+    blocking(move || run_or_queue(&s, &account, Pending::Flag { folder, uids, flag, value })).await
+}
+
+#[tauri::command]
+pub async fn mark_all_read(state: St<'_>, account: String, folder: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let uids = s.with_session(&account, Lane::Ui, |sess| imapc::unseen_uids(sess, &folder))?;
+        if uids.is_empty() {
+            return Ok(());
+        }
+        s.store.set_flag(&account, &folder, &uids, "seen", true)?;
+        s.with_session(&account, Lane::Ui, |sess| imapc::store_flag(sess, &folder, &uids, "seen", true))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn move_messages(state: St<'_>, account: String, folder: String, uids: Vec<u32>, dest: String) -> Result<bool> {
+    let s = state.inner().clone();
+    blocking(move || run_or_queue(&s, &account, Pending::Move { folder, uids, dest })).await
+}
+
+/// Undo a move: find the messages in the folder they went to and bring them back.
+#[tauri::command]
+pub async fn undo_move(state: St<'_>, account: String, from: String, to: String, message_ids: Vec<String>) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || s.with_session(&account, Lane::Ui, |sess| imapc::move_back(sess, &from, &to, &message_ids))).await
+}
+
+/// Used for labels: on Bridge, copying into Labels/X applies the label.
+#[tauri::command]
+pub async fn copy_messages(state: St<'_>, account: String, folder: String, uids: Vec<u32>, dest: String) -> Result<bool> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let queued = run_or_queue(&s, &account, Pending::Copy { folder, uids, dest: dest.clone() })?;
+        if !queued {
+            // Refresh the label folder so the chip shows up straight away.
+            let _ = s.with_session(&account, Lane::Ui, |sess| imapc::sync_folder(sess, &s.store, &account, &dest, 200));
+        }
+        Ok(queued)
+    })
+    .await
+}
+
+/// Take a label off a message, wherever the message is being viewed from.
+#[tauri::command]
+pub async fn remove_label(state: St<'_>, account: String, label: String, message_id: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let uids = s.with_session(&account, Lane::Ui, |sess| imapc::uids_by_message_id(sess, &label, &message_id))?;
+        if !uids.is_empty() {
+            s.with_session(&account, Lane::Ui, |sess| imapc::delete_messages(sess, &label, &uids))?;
+        }
+        // Clear whatever the cache thinks is in the label, including stale rows.
+        let cached = s.store.uids_by_message_id(&account, &label, message_id.trim_matches(['<', '>']))?;
+        s.store.remove(&account, &label, &cached)?;
+        s.store.remove(&account, &label, &uids)
+    })
+    .await
+}
+
+/// Expunge from the folder. In Trash and Spam this deletes for good; in a label folder it only
+/// takes the label off.
+#[tauri::command]
+pub async fn delete_messages(state: St<'_>, account: String, folder: String, uids: Vec<u32>) -> Result<bool> {
+    let s = state.inner().clone();
+    blocking(move || run_or_queue(&s, &account, Pending::Delete { folder, uids })).await
+}
+
+#[tauri::command]
+pub async fn empty_folder(state: St<'_>, account: String, folder: String) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let uids = s.with_session(&account, Lane::Ui, |sess| imapc::all_uids(sess, &folder))?;
+        if !uids.is_empty() {
+            s.with_session(&account, Lane::Ui, |sess| imapc::delete_messages(sess, &folder, &uids))?;
+        }
+        s.store.forget_folder(&account, &folder)?;
+        Ok(uids.len() as u32)
+    })
+    .await
+}
+
+// ---------- offline queue ----------
+
+#[tauri::command]
+pub async fn outbox_count(state: St<'_>) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || s.store.outbox_count()).await
+}
+
+#[derive(Serialize)]
+pub struct FlushResult {
+    done: u32,
+    rejected: u32,
+}
+
+#[tauri::command]
+pub async fn outbox_flush(state: St<'_>, account: String) -> Result<FlushResult> {
+    let s = state.inner().clone();
+    blocking(move || flush(&s, &account).map(|(done, rejected)| FlushResult { done, rejected })).await
+}
+
+// ---------- composing ----------
+
+fn collect_files(s: &AppState, account: &str, attachments: &[OutgoingAttachment]) -> Result<Vec<FilePart>> {
+    let mut files = Vec::new();
+    for a in attachments {
+        if let Some(path) = &a.path {
+            let p = PathBuf::from(path);
+            let bytes = std::fs::read(&p).map_err(|e| Error::msg(format!("Could not read {}: {e}", p.display())))?;
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
+            let mime = mime_guess::from_path(&p).first_or_octet_stream().to_string();
+            files.push(FilePart { name, mime, bytes });
+        } else if let Some(src) = &a.source {
+            let data = parse::attachment(&raw_message(s, account, &src.folder, src.uid)?, src.index)?;
+            files.push(FilePart { name: data.name, mime: data.mime, bytes: data.bytes });
+        } else if let Some(file) = &a.data {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(file.base64.as_bytes())
+                .map_err(|_| Error::msg(format!("Could not read the attachment {}.", file.name)))?;
+            let mime = if file.mime.trim().is_empty() { mime_guess::from_path(&file.name).first_or_octet_stream().to_string() } else { file.mime.clone() };
+            files.push(FilePart { name: safe_file_name(&file.name), mime, bytes });
+        }
+    }
+    Ok(files)
+}
+
+/// Returns true when Bridge was unreachable and the message was queued to go out later.
+#[tauri::command]
+pub async fn send_message(state: St<'_>, account: String, outgoing: Outgoing, replied_to: Option<MessageRef>, draft: Option<MessageRef>) -> Result<bool> {
+    let s = state.inner().clone();
+    blocking(move || {
+        // Catch a bad address now instead of when the queue is replayed.
+        let acc = s.account(&account)?;
+        smtp::build(&acc, &Outgoing { attachments: vec![], ..outgoing.clone() }, vec![], false)?;
+        run_or_queue(&s, &account, Pending::Send { outgoing: Box::new(outgoing), replied_to, draft })
+    })
+    .await
+}
+
+/// Store the draft in the Drafts folder and return the UID it got, so the next autosave can
+/// replace it.
+#[tauri::command]
+pub async fn save_draft(state: St<'_>, account: String, outgoing: Outgoing, drafts_folder: String, replace: Option<u32>) -> Result<Option<u32>> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let acc = s.account(&account)?;
+        let files = collect_files(&s, &account, &outgoing.attachments)?;
+        let message = smtp::build(&acc, &outgoing, files, true)?;
+        let id = smtp::message_id_of(&message);
+        let bytes = message.formatted();
+        let uid = s.with_session(&account, Lane::Ui, |sess| imapc::append_tracked(sess, &drafts_folder, &bytes, true, &id))?;
+        if let Some(old) = replace.filter(|old| Some(*old) != uid) {
+            let _ = s.with_session(&account, Lane::Ui, |sess| imapc::delete_messages(sess, &drafts_folder, &[old]));
+            let _ = s.store.remove(&account, &drafts_folder, &[old]);
+        }
+        Ok(uid)
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileInfo {
+    path: String,
+    name: String,
+    size: u64,
+}
+
+#[tauri::command]
+pub async fn file_info(paths: Vec<String>) -> Result<Vec<FileInfo>> {
+    blocking(move || {
+        Ok(paths
+            .into_iter()
+            .filter_map(|path| {
+                let meta = std::fs::metadata(&path).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let name = PathBuf::from(&path).file_name()?.to_string_lossy().into_owned();
+                Some(FileInfo { path, name, size: meta.len() })
+            })
+            .collect())
+    })
+    .await
+}
+
+/// Answer a calendar invitation. `response` is accepted, tentative or declined.
+#[tauri::command]
+pub async fn invite_reply(state: St<'_>, account: String, from: String, folder: String, uid: u32, response: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let acc = s.account(&account)?;
+        let (invite, text) = parse::invite(&raw_message(&s, &account, &folder, uid)?).ok_or_else(|| Error::msg("This message has no invitation to answer."))?;
+        if invite.organizer_email.is_empty() {
+            return Err(Error::msg("The invitation does not say who organised it, so there is nobody to answer."));
+        }
+        let (partstat, word) = match response.as_str() {
+            "accepted" => ("ACCEPTED", "Accepted"),
+            "tentative" => ("TENTATIVE", "Tentative"),
+            "declined" => ("DECLINED", "Declined"),
+            _ => return Err(Error::msg("Unknown response.")),
+        };
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let reply = ics::reply(&text, &from, &acc.display_name, partstat, &stamp).ok_or_else(|| Error::msg("The invitation could not be read."))?;
+        let who = if acc.display_name.trim().is_empty() { from.clone() } else { acc.display_name.trim().to_string() };
+        let note = format!("{who} has {} the invitation: {}", word.to_lowercase(), invite.summary);
+        let subject = format!("{word}: {}", invite.summary);
+        let message = smtp::build_calendar_reply(&acc, &from, &invite.organizer_email, &subject, &note, reply)?;
+        smtp::send(&acc, &s.password(&account)?, &message)
+    })
+    .await
+}
+
+// ---------- contacts book ----------
+
+#[tauri::command]
+pub async fn book_list(state: St<'_>, query: String) -> Result<Vec<BookContact>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.book(query.trim())).await
+}
+
+#[tauri::command]
+pub async fn book_save(state: St<'_>, contact: BookContact) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let email = contact.email.trim();
+        if !email.contains('@') || email.contains(char::is_whitespace) {
+            return Err(Error::msg("Enter a valid email address."));
+        }
+        s.store.save_contact(&contact).map_err(|e| match e {
+            Error::Db(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::ConstraintViolation => {
+                Error::msg("Another contact already uses that address.")
+            }
+            other => other,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn book_delete(state: St<'_>, id: i64) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || s.store.delete_contact(id)).await
+}
+
+/// Parse vCard text (what Proton, Google and Apple export) into name/address pairs.
+pub fn parse_vcards(text: &str) -> Vec<BookContact> {
+    let mut out = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        if let Some(rest) = raw.strip_prefix(' ').or_else(|| raw.strip_prefix('\t')) {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(rest);
+                continue;
+            }
+        }
+        lines.push(raw.trim_end().to_string());
+    }
+    let (mut name, mut note, mut emails): (String, String, Vec<String>) = Default::default();
+    let unescape = |v: &str| v.replace("\\n", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\");
+    for line in lines {
+        let Some((head, value)) = line.split_once(':') else { continue };
+        // Apple prefixes properties with a group, e.g. "item1.EMAIL;type=INTERNET".
+        let key = head.split(';').next().unwrap_or("").rsplit('.').next().unwrap_or("").to_ascii_uppercase();
+        match key.as_str() {
+            "BEGIN" => {
+                name.clear();
+                note.clear();
+                emails.clear();
+            }
+            "FN" => name = unescape(value).trim().to_string(),
+            "N" if name.is_empty() => {
+                let parts: Vec<&str> = value.split(';').collect();
+                name = format!("{} {}", parts.get(1).unwrap_or(&""), parts.first().unwrap_or(&"")).trim().to_string();
+            }
+            "EMAIL" => {
+                let email = value.trim().to_lowercase();
+                if email.contains('@') && !emails.contains(&email) {
+                    emails.push(email);
+                }
+            }
+            "NOTE" => note = unescape(value).trim().to_string(),
+            "END" => {
+                for email in emails.drain(..) {
+                    out.push(BookContact { id: 0, name: name.clone(), email, note: note.clone() });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn book_import(state: St<'_>, path: String) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+        let found = parse_vcards(&text);
+        if found.is_empty() {
+            return Err(Error::msg("No contacts with an email address were found in that file."));
+        }
+        for c in &found {
+            s.store.save_contact(c)?;
+        }
+        Ok(found.len() as u32)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn book_export(state: St<'_>, path: String) -> Result<u32> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let escape = |v: &str| v.replace('\\', "\\\\").replace(',', "\\,").replace(';', "\\;").replace('\n', "\\n");
+        let book = s.store.book("")?;
+        let mut out = String::new();
+        for c in &book {
+            let name = if c.name.is_empty() { &c.email } else { &c.name };
+            out.push_str(&format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:{}\r\nEMAIL;TYPE=INTERNET:{}\r\n", escape(name), c.email));
+            if !c.note.is_empty() {
+                out.push_str(&format!("NOTE:{}\r\n", escape(&c.note)));
+            }
+            out.push_str("END:VCARD\r\n");
+        }
+        std::fs::write(path, out)?;
+        Ok(book.len() as u32)
+    })
+    .await
+}
+
+// ---------- privacy ----------
+
+#[tauri::command]
+pub fn inspect_link(url: String) -> LinkReport {
+    links::inspect(&url)
+}
+
+#[tauri::command]
+pub async fn resolve_link(url: String) -> Result<LinkReport> {
+    blocking(move || links::resolve(&url)).await
+}
+
+#[tauri::command]
+pub fn open_external(app: AppHandle, url: String) -> Result<()> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")) {
+        return Err(Error::msg("Only web, mail and phone links can be opened."));
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| Error::msg(format!("Could not open the link: {e}")))
+}
+
+#[tauri::command]
+pub async fn unsubscribe_one_click(state: St<'_>, url: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        unsubscribe::one_click(&url)?;
+        let _ = s.store.add_privacy(0, 0, 0, 1, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unsubscribe_mailto(state: St<'_>, account: String, from: String, mailto: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let (to, subject, body) = unsubscribe::parse_mailto(&mailto).ok_or_else(|| Error::msg("The unsubscribe address in this message is not valid."))?;
+        let acc = s.account(&account)?;
+        let out = Outgoing {
+            from,
+            to: vec![to],
+            cc: vec![],
+            bcc: vec![],
+            subject,
+            html: body.clone(),
+            text: body,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let message = smtp::build(&acc, &out, vec![], false)?;
+        smtp::send(&acc, &s.password(&account)?, &message)?;
+        let _ = s.store.add_privacy(0, 0, 0, 1, 0);
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyStats {
+    all_time: PrivacyTotals,
+    last30: PrivacyTotals,
+}
+
+#[tauri::command]
+pub async fn privacy_stats(state: St<'_>) -> Result<PrivacyStats> {
+    let s = state.inner().clone();
+    blocking(move || {
+        let since = (chrono::Local::now() - chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+        Ok(PrivacyStats { all_time: s.store.privacy_totals("")?, last30: s.store.privacy_totals(&since)? })
+    })
+    .await
+}
+
+// ---------- settings and housekeeping ----------
+
+#[tauri::command]
+pub async fn settings_get(state: St<'_>) -> Result<Option<String>> {
+    let s = state.inner().clone();
+    blocking(move || s.store.setting("ui")).await
+}
+
+#[tauri::command]
+pub async fn settings_set(state: St<'_>, value: String) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || {
+        // The window's close button reads this without going through the UI.
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&value) {
+            s.close_to_tray.store(v.get("closeToTray").and_then(|b| b.as_bool()).unwrap_or(false), Ordering::Relaxed);
+        }
+        s.store.set_setting("ui", &value)
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    messages: u64,
+    bytes: u64,
+}
+
+#[tauri::command]
+pub async fn cache_stats(state: St<'_>) -> Result<CacheStats> {
+    let s = state.inner().clone();
+    blocking(move || s.store.cache_stats().map(|(messages, bytes)| CacheStats { messages, bytes })).await
+}
+
+#[tauri::command]
+pub async fn cache_clear(state: St<'_>) -> Result<()> {
+    let s = state.inner().clone();
+    blocking(move || s.store.clear_cache()).await
+}
+
+/// Show the unread count on the tray icon and the taskbar or dock.
+#[tauri::command]
+pub fn set_unread(app: AppHandle, count: u32) {
+    crate::shell::show_unread(&app, count);
+}
+
+pub fn data_file(app: &AppHandle) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let dir = app.path().app_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join("mail.db"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_vcards_from_different_exporters() {
+        let text = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ana Li\r\nitem1.EMAIL;TYPE=INTERNET:Ana@Example.com\r\nEMAIL:ana.li@work.example\r\nNOTE:Met at the\r\n  conference\r\nEND:VCARD\r\nBEGIN:VCARD\r\nN:Okafor;Maya;;;\r\nEMAIL;PREF=1:maya@example.org\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:No Address\r\nEND:VCARD\r\n";
+        let found = parse_vcards(text);
+        assert_eq!(found.len(), 3);
+        assert_eq!((found[0].name.as_str(), found[0].email.as_str()), ("Ana Li", "ana@example.com"));
+        assert_eq!(found[0].note, "Met at the conference");
+        assert_eq!(found[1].email, "ana.li@work.example");
+        assert_eq!((found[2].name.as_str(), found[2].email.as_str()), ("Maya Okafor", "maya@example.org"));
+    }
+
+    /// Needs a real server, like the round trip in imap_client.rs:
+    ///   RELAYINBOX_TEST_USER=... RELAYINBOX_TEST_PASS=... cargo test live_offline_queue -- --ignored
+    #[test]
+    #[ignore]
+    fn live_offline_queue() {
+        let (Ok(user), Ok(_)) = (std::env::var("RELAYINBOX_TEST_USER"), std::env::var("RELAYINBOX_TEST_PASS")) else {
+            return eprintln!("RELAYINBOX_TEST_USER not set, skipping");
+        };
+        let port: u16 = std::env::var("RELAYINBOX_TEST_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(1143);
+        let s = AppState::new(crate::mail::store::Store::in_memory());
+        let mut account = Account {
+            id: "q".into(), name: "Q".into(), display_name: "Q".into(), username: user.clone(), host: "127.0.0.1".into(),
+            imap_port: port, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(),
+        };
+        s.store.save_account(&account).unwrap();
+
+        let stamp = chrono::Utc::now().timestamp();
+        let raw = format!("Subject: Relay Inbox queue test {stamp}\r\nMessage-ID: <q{stamp}@selftest>\r\n\r\nhi\r\n");
+        s.with_session("q", Lane::Ui, |sess| Ok(sess.append("INBOX", raw.as_bytes())?)).unwrap();
+        s.with_session("q", Lane::Ui, |sess| imapc::sync_folder(sess, &s.store, "q", "INBOX", 50)).unwrap();
+        let uid = s.store.uids_by_message_id("q", "INBOX", &format!("q{stamp}@selftest")).unwrap()[0];
+
+        // Online: applied at once, nothing queued.
+        assert!(!run_or_queue(&s, "q", Pending::Flag { folder: "INBOX".into(), uids: vec![uid], flag: "flagged".into(), value: true }).unwrap());
+        assert_eq!(s.store.outbox_count().unwrap(), 0);
+
+        // "Bridge closed": point the account at a port nothing listens on.
+        account.imap_port = 9;
+        s.store.save_account(&account).unwrap();
+        s.drop_sessions("q");
+        assert!(run_or_queue(&s, "q", Pending::Flag { folder: "INBOX".into(), uids: vec![uid], flag: "seen".into(), value: true }).unwrap());
+        assert!(run_or_queue(&s, "q", Pending::Move { folder: "INBOX".into(), uids: vec![uid], dest: "Archive".into() }).unwrap());
+        assert_eq!(s.store.outbox_count().unwrap(), 2);
+        assert!(s.store.uids_by_message_id("q", "INBOX", &format!("q{stamp}@selftest")).unwrap().is_empty(), "the list reflects the move straight away");
+        assert!(matches!(flush(&s, "q"), Err(Error::BridgeOffline)), "still offline: the queue stays put");
+        assert_eq!(s.store.outbox_count().unwrap(), 2);
+
+        // Back online: the queue drains in order and the server ends up where the user left it.
+        account.imap_port = port;
+        s.store.save_account(&account).unwrap();
+        assert_eq!(flush(&s, "q").unwrap(), (2, 0));
+        assert_eq!(s.store.outbox_count().unwrap(), 0);
+        let (in_inbox, in_archive) = s
+            .with_session("q", Lane::Ui, |sess| {
+                Ok((imapc::uids_by_message_id(sess, "INBOX", &format!("q{stamp}@selftest"))?, imapc::uids_by_message_id(sess, "Archive", &format!("q{stamp}@selftest"))?))
+            })
+            .unwrap();
+        assert!(in_inbox.is_empty());
+        assert_eq!(in_archive.len(), 1);
+        s.with_session("q", Lane::Ui, |sess| imapc::sync_folder(sess, &s.store, "q", "Archive", 50)).unwrap();
+        let row = s.store.by_uids("q", "Archive", &in_archive).unwrap().remove(0);
+        assert!(row.seen && row.flagged, "both flag changes arrived");
+        s.with_session("q", Lane::Ui, |sess| imapc::delete_messages(sess, "Archive", &in_archive)).unwrap();
+    }
+
+    #[test]
+    fn queued_changes_survive_as_json() {
+        let p = Pending::Move { folder: "INBOX".into(), uids: vec![4, 5], dest: "Archive".into() };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"kind\":\"move\""));
+        assert!(matches!(serde_json::from_str::<Pending>(&json).unwrap(), Pending::Move { uids, .. } if uids == vec![4, 5]));
+
+        let out = Outgoing {
+            from: "a@example.com".into(), to: vec!["b@example.com".into()], cc: vec![], bcc: vec![], subject: "s".into(),
+            html: "h".into(), text: "t".into(), in_reply_to: None, references: vec![],
+            attachments: vec![OutgoingAttachment { path: None, source: None, data: Some(InlineFile { name: "a.txt".into(), mime: "text/plain".into(), base64: "aGk=".into() }) }],
+        };
+        let p = Pending::Send { outgoing: Box::new(out), replied_to: Some(MessageRef { folder: "INBOX".into(), uid: 9 }), draft: None };
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"repliedTo\""));
+        assert!(matches!(serde_json::from_str::<Pending>(&json).unwrap(), Pending::Send { replied_to: Some(r), .. } if r.uid == 9));
+    }
+}

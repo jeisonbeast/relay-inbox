@@ -1,0 +1,244 @@
+export interface Account {
+  id: string;
+  name: string;
+  displayName: string;
+  username: string;
+  host: string;
+  imapPort: number;
+  smtpPort: number;
+  security: "starttls" | "ssl";
+  addresses: string[];
+  /** Default signature. */
+  signature: string;
+  /** Signatures for individual addresses (lowercase address -> text). */
+  signatures: Record<string, string>;
+}
+
+export type AccountInput = Account & { password: string };
+
+export type FolderKind =
+  | "inbox" | "drafts" | "sent" | "starred" | "archive" | "spam" | "trash" | "all" | "folder" | "label" | "other";
+
+export interface Folder {
+  path: string;
+  name: string;
+  kind: FolderKind;
+  total: number;
+  unread: number;
+}
+
+export interface Contact {
+  name: string;
+  email: string;
+}
+
+export interface MessageSummary {
+  account: string;
+  uid: number;
+  folder: string;
+  messageId: string;
+  subject: string;
+  from: Contact;
+  to: Contact[];
+  date: number;
+  preview: string;
+  seen: boolean;
+  flagged: boolean;
+  answered: boolean;
+  hasAttachments: boolean;
+  size: number;
+  threadId: string;
+  labels: string[];
+}
+
+export interface AttachmentInfo {
+  index: number;
+  name: string;
+  mime: string;
+  size: number;
+}
+
+export interface PrivacyReport {
+  trackers: string[];
+  blockedImages: number;
+  cleanedLinks: number;
+  trackedLinks: number;
+}
+
+export interface Unsubscribe {
+  oneClick: string | null;
+  mailto: string | null;
+  link: string | null;
+}
+
+export interface Invite {
+  method: string;
+  uid: string;
+  sequence: number;
+  summary: string;
+  location: string;
+  description: string;
+  start: string;
+  end: string;
+  timezone: string;
+  organizerName: string;
+  organizerEmail: string;
+  attendees: number;
+}
+
+export interface MessageDetail {
+  account: string;
+  uid: number;
+  folder: string;
+  messageId: string;
+  references: string[];
+  subject: string;
+  from: Contact;
+  to: Contact[];
+  cc: Contact[];
+  bcc: Contact[];
+  replyTo: Contact[];
+  date: number;
+  html: string;
+  text: string;
+  isHtml: boolean;
+  attachments: AttachmentInfo[];
+  privacy: PrivacyReport;
+  unsubscribe: Unsubscribe;
+  imagesLoaded: boolean;
+  invite: Invite | null;
+}
+
+export interface LinkReport {
+  original: string;
+  cleaned: string;
+  host: string;
+  removedParams: string[];
+  unwrappedFrom: string | null;
+  tracked: boolean;
+  warning: string | null;
+}
+
+export interface SyncResult {
+  messages: MessageSummary[];
+  total: number;
+  newUids: number[];
+  /** Offline changes the server refused when they were replayed. */
+  rejected: number;
+}
+
+export interface OutgoingAttachment {
+  path?: string;
+  source?: { folder: string; uid: number; index: number };
+  /** A file dropped or pasted into the composer. */
+  data?: { name: string; mime: string; base64: string };
+}
+
+export interface Outgoing {
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  html: string;
+  text: string;
+  inReplyTo?: string | null;
+  references: string[];
+  attachments: OutgoingAttachment[];
+}
+
+export interface MessageRef {
+  folder: string;
+  uid: number;
+}
+
+export interface BookContact {
+  id: number;
+  name: string;
+  email: string;
+  note: string;
+}
+
+export interface Template {
+  id: string;
+  name: string;
+  subject: string;
+  html: string;
+}
+
+export interface PrivacyTotals {
+  trackers: number;
+  links: number;
+  images: number;
+  unsubscribes: number;
+  messages: number;
+}
+
+export interface FileInfo {
+  path: string;
+  name: string;
+  size: number;
+}
+
+export interface Settings {
+  theme: "system" | "light" | "dark";
+  density: "comfortable" | "compact";
+  blockImages: boolean;
+  cleanLinks: boolean;
+  confirmLinks: boolean;
+  notifications: boolean;
+  pollSeconds: number;
+  markReadOnOpen: boolean;
+  undoSeconds: number;
+  /** Senders whose remote images load without asking. */
+  trustedSenders: string[];
+  autoCheckUpdates: boolean;
+  lastSeenVersion: string;
+  /** Group replies with the message they answer. */
+  conversations: boolean;
+  /** Recolour HTML mail to match the dark theme. */
+  darkMessages: boolean;
+  /** Closing the window keeps the app running in the tray. Read by the Rust side too. */
+  closeToTray: boolean;
+  templates: Template[];
+  /** New mail from these addresses goes straight to Spam. */
+  blockedSenders: string[];
+}
+
+export const defaultSettings: Settings = {
+  theme: "system",
+  density: "comfortable",
+  blockImages: true,
+  cleanLinks: true,
+  confirmLinks: true,
+  notifications: true,
+  pollSeconds: 60,
+  markReadOnOpen: true,
+  undoSeconds: 5,
+  trustedSenders: [],
+  autoCheckUpdates: true,
+  lastSeenVersion: "",
+  conversations: true,
+  darkMessages: true,
+  closeToTray: false,
+  templates: [],
+  blockedSenders: [],
+};
+
+/** What the composer is working on. */
+export interface Draft {
+  key: number;
+  accountId: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  html: string;
+  attachments: (OutgoingAttachment & { name: string; size: number })[];
+  inReplyTo?: string | null;
+  references: string[];
+  repliedTo?: MessageRef;
+  /** Set when this was opened from the Drafts folder. */
+  draftUid?: number;
+}

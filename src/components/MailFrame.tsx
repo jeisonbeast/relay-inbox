@@ -1,0 +1,95 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+
+interface Props {
+  html: string;
+  /** Plain-text mail follows the app theme; HTML mail keeps the white page it was designed for. */
+  themed: boolean;
+  allowRemote: boolean;
+  /** Recolour a light HTML message for the dark theme. */
+  invert?: boolean;
+  onLink: (href: string) => void;
+}
+
+function readVar(name: string) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+/**
+ * Mail is rendered in a sandboxed frame with scripts switched off and its own strict content
+ * policy, so nothing a sender writes can run code or reach into the app.
+ */
+export function MailFrame({ html, themed, allowRemote, invert = false, onLink }: Props) {
+  const ref = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(240);
+  const onLinkRef = useRef(onLink);
+  onLinkRef.current = onLink;
+
+  const theme = document.documentElement.dataset.theme;
+  const doc = useMemo(() => {
+    const fg = themed ? readVar("--text") : "#1d1d20";
+    // Inverted, this light grey lands on the app's dark panel colour instead of pure black.
+    const bg = themed ? "transparent" : invert ? "#e6e5e3" : "#ffffff";
+    const link = themed ? readVar("--accent") : "#0b57d0";
+    const img = allowRemote ? "data: https:" : "data:";
+    return `<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${img}; style-src 'unsafe-inline'; font-src data:">
+<meta name="referrer" content="no-referrer">
+<style>
+  html { background: ${bg}; }
+  body { margin: 0; padding: ${themed ? "0" : "20px 22px"}; color: ${fg}; font: 14.5px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; overflow-wrap: anywhere; overflow: hidden; }
+  a { color: ${link}; }
+  img { max-width: 100%; height: auto; }
+  /* Stand-ins for remote images that are being held back: keep them from stretching into big empty squares. */
+  img[src^="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw"] { height: revert; max-height: 72px; }
+  table { max-width: 100%; }
+  blockquote { margin: 8px 0; padding-left: 12px; border-left: 2px solid #c9c6bf; }
+  pre { white-space: pre-wrap; }
+  ${
+    invert
+      ? `html { filter: invert(1) hue-rotate(180deg); }
+  /* Flip pictures back so photos and logos keep their real colours. */
+  img, video, picture, svg, [style*="background-image"], [background] { filter: invert(1) hue-rotate(180deg); }`
+      : ""
+  }
+</style></head><body>${html}</body></html>`;
+    // theme is read so the frame re-renders when the app switches between light and dark
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [html, themed, allowRemote, invert, theme]);
+
+  useEffect(() => {
+    const frame = ref.current;
+    if (!frame) return;
+    let observer: ResizeObserver | undefined;
+
+    const wire = () => {
+      const inner = frame.contentDocument;
+      if (!inner?.body) return;
+      // Measure the body, not the document: the document is never shorter than the frame itself.
+      const fit = () => setHeight(Math.max(60, Math.ceil(inner.body.offsetHeight)));
+      fit();
+      observer = new ResizeObserver(fit);
+      observer.observe(inner.body);
+      inner.querySelectorAll("img").forEach((img) => img.addEventListener("load", fit, { once: true }));
+
+      inner.addEventListener("click", (e) => {
+        const a = (e.target as Element | null)?.closest?.("a[href]");
+        if (!a) return;
+        e.preventDefault();
+        const href = a.getAttribute("href") ?? "";
+        if (href && !href.startsWith("#")) onLinkRef.current(href);
+      });
+      // Keyboard shortcuts should keep working after clicking inside a message.
+      inner.addEventListener("keydown", (e) => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: e.key, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey }));
+      });
+    };
+
+    frame.addEventListener("load", wire);
+    return () => {
+      frame.removeEventListener("load", wire);
+      observer?.disconnect();
+    };
+  }, [doc]);
+
+  return <iframe ref={ref} className="mail-frame" title="Message" sandbox="allow-same-origin" srcDoc={doc} style={{ height }} />;
+}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F4703F"/>
+      <stop offset="1" stop-color="#D23F17"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="212" fill="url(#bg)"/>
+  <!-- a message being passed along: two fading dots, then the one that lands -->
+  <circle cx="268" cy="286" r="24" fill="#fff" opacity=".36"/>
+  <circle cx="366" cy="284" r="36" fill="#fff" opacity=".64"/>
+  <circle cx="512" cy="356" r="64" fill="#fff"/>
+  <!-- the inbox tray -->
+  <g fill="none" stroke="#fff" stroke-width="60" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M246 536v134a72 72 0 0 0 72 72h388a72 72 0 0 0 72-72V536"/>
+    <path d="M246 536h142c9 0 17 6 20 14 16 36 55 60 104 60s88-24 104-60c3-8 11-14 20-14h142"/>
+  </g>
+</svg>

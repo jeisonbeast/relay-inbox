@@ -1,0 +1,775 @@
+import { create } from "zustand";
+import { api, errorText } from "./api";
+import { defaultSettings } from "./types";
+import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, Settings } from "./types";
+import { plural } from "./lib/format";
+import { ALL_INBOXES, conversations, folderByKind, groupByFolder, rowKey } from "./lib/threads";
+import type { Conversation, Row } from "./lib/threads";
+
+export interface Toast {
+  id: number;
+  text: string;
+  kind: "info" | "ok" | "error";
+  /** Shows a spinner instead of an icon and stays until dismissed. */
+  busy?: boolean;
+  action?: { label: string; run: () => void };
+}
+
+export type Panel = null | "settings" | "add-account" | "shortcuts" | "whats-new" | "contacts";
+export type Filter = "all" | "unread" | "starred";
+export type Scope = "folder" | "everywhere";
+type MoveTarget = { kind: FolderKind } | { path: string; name: string };
+
+const PAGE = 100;
+let toastId = 0;
+let draftKey = 0;
+
+interface State {
+  ready: boolean;
+  accounts: Account[];
+  /** The account whose folders are in the sidebar and that new messages are written from. */
+  accountId: string | null;
+  foldersBy: Record<string, Folder[]>;
+  /** Folders of the active account. */
+  folders: Folder[];
+  /** An IMAP path, or ALL_INBOXES. */
+  folderPath: string;
+  messages: Row[];
+  total: number;
+  limit: number;
+  syncing: boolean;
+  /** Set to the error text while Bridge cannot be reached. */
+  offline: string | null;
+  /** Changes made offline that are waiting to be replayed. */
+  pending: number;
+
+  /** Row keys. */
+  selected: string[];
+  /** Key of the open conversation (its newest row in the list). */
+  openKey: string | null;
+  /** Every message of the open conversation, oldest first. */
+  thread: Row[];
+  /** The newest message of the open conversation, once loaded. Shortcuts act on this. */
+  detail: MessageDetail | null;
+
+  filter: Filter;
+  query: string;
+  scope: Scope;
+  results: Row[] | null;
+  searching: boolean;
+
+  settings: Settings;
+  draft: Draft | null;
+  panel: Panel;
+  linkPrompt: LinkReport | null;
+  toasts: Toast[];
+
+  init: () => Promise<void>;
+  /** Start-up for a pop-out window: settings and one account, without syncing a mailbox. */
+  boot: (account: string) => Promise<void>;
+  reloadAccounts: (selectId?: string) => Promise<void>;
+  selectAccount: (id: string) => Promise<void>;
+  refreshFolders: (account?: string) => Promise<void>;
+  openFolder: (path: string) => Promise<void>;
+  /** Sync what is on screen. Resolves with the unread messages that just arrived. */
+  sync: () => Promise<Row[]>;
+  syncBackground: (account?: string) => Promise<void>;
+  loadMore: () => Promise<void>;
+
+  open: (conv: Conversation) => Promise<void>;
+  closeMessage: () => void;
+  setDetail: (detail: MessageDetail | null) => void;
+  setSelected: (keys: string[]) => void;
+  step: (delta: 1 | -1) => void;
+
+  setFlag: (rows: Row[], flag: "seen" | "flagged", value: boolean) => Promise<void>;
+  moveRows: (rows: Row[], target: MoveTarget, done: string) => Promise<void>;
+  archive: (rows: Row[]) => Promise<void>;
+  trash: (rows: Row[]) => Promise<void>;
+  spam: (rows: Row[]) => Promise<void>;
+  applyLabel: (rows: Row[], label: Folder) => Promise<void>;
+  removeLabel: (row: Row, label: string) => Promise<void>;
+  markAllRead: () => Promise<void>;
+  emptyFolder: () => Promise<void>;
+  blockSender: (email: string, row?: Row) => Promise<void>;
+
+  setFilter: (f: Filter) => void;
+  setScope: (s: Scope) => void;
+  search: (q: string) => Promise<void>;
+  searchServer: () => Promise<void>;
+
+  updateSettings: (patch: Partial<Settings>) => void;
+  setPanel: (p: Panel) => void;
+  setLinkPrompt: (r: LinkReport | null) => void;
+  compose: (d: Partial<Draft>) => void;
+  closeComposer: () => void;
+  deliver: (draft: Draft, outgoing: Outgoing) => void;
+  refreshPending: () => Promise<void>;
+
+  toast: (text: string, kind?: Toast["kind"], extra?: { action?: Toast["action"]; busy?: boolean; ttl?: number }) => number;
+  dismissToast: (id: number) => void;
+}
+
+function applyTheme(theme: Settings["theme"], density: Settings["density"]) {
+  const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.documentElement.dataset.density = density;
+}
+
+/** The rows the list is showing right now, after search and the filter chips. */
+export function visibleRows(s: Pick<State, "results" | "messages" | "filter" | "selected">): Row[] {
+  const base = s.results ?? s.messages;
+  if (s.filter === "unread") {
+    // Keep what is open in view even after it has been marked read.
+    const keep = new Set(s.selected);
+    return base.filter((m) => !m.seen || keep.has(rowKey(m)));
+  }
+  if (s.filter === "starred") return base.filter((m) => m.flagged);
+  return base;
+}
+
+export function visibleConversations(s: Pick<State, "results" | "messages" | "filter" | "selected" | "settings">): Conversation[] {
+  return conversations(visibleRows(s), s.settings.conversations);
+}
+
+const byDate = (a: Row, b: Row) => b.date - a.date || b.uid - a.uid;
+
+/** Pop-out windows know about one account only, so they leave the app-wide unread badge alone. */
+const isMainWindow = !new URLSearchParams(window.location.search).get("view");
+
+export const useMail = create<State>((set, get) => {
+  /** Guards against a slow response landing after the user has moved to another folder. */
+  const viewKey = () => `${get().accountId}|${get().folderPath}`;
+
+  /** Which (account, folder) pairs make up the current view. */
+  const viewSources = (): { account: string; folder: string }[] => {
+    const s = get();
+    if (s.folderPath === ALL_INBOXES) return s.accounts.map((a) => ({ account: a.id, folder: "INBOX" }));
+    return s.accountId ? [{ account: s.accountId, folder: s.folderPath }] : [];
+  };
+
+  const patchRows = (rows: Row[], patch: (r: Row) => Partial<Row>) => {
+    const hit = new Set(rows.map(rowKey));
+    const apply = (list: Row[]) => list.map((m) => (hit.has(rowKey(m)) ? { ...m, ...patch(m) } : m));
+    set((s) => ({ messages: apply(s.messages), results: s.results ? apply(s.results) : null, thread: apply(s.thread) }));
+  };
+
+  /** Drop rows from the list right away and move the reader to a sensible neighbour. */
+  const dropFromView = (rows: Row[]) => {
+    const hit = new Set(rows.map(rowKey));
+    const s = get();
+    const before = visibleConversations(s);
+    const at = before.findIndex((c) => c.key === s.openKey);
+    const openGone = at >= 0 && before[at].rows.every((r) => hit.has(rowKey(r)));
+
+    set({
+      messages: s.messages.filter((m) => !hit.has(rowKey(m))),
+      results: s.results ? s.results.filter((m) => !hit.has(rowKey(m))) : null,
+      thread: s.thread.filter((m) => !hit.has(rowKey(m))),
+      total: Math.max(0, s.total - rows.length),
+      selected: s.selected.filter((k) => !hit.has(k)),
+    });
+
+    if (!openGone) return;
+    const survives = (c: Conversation) => c.rows.some((r) => !hit.has(rowKey(r)));
+    const next = before.slice(at + 1).find(survives) ?? [...before.slice(0, at)].reverse().find(survives);
+    if (!next) return set({ openKey: null, thread: [], detail: null, selected: [] });
+    // Re-read the conversation from the trimmed list so it no longer holds removed rows.
+    const fresh = visibleConversations(get()).find((c) => c.rows.some((r) => next.rows.some((n) => rowKey(n) === rowKey(r))));
+    if (fresh) void get().open(fresh);
+  };
+
+  const fail = (e: unknown) => {
+    get().toast(errorText(e), "error");
+  };
+
+  const queuedNote = () => {
+    get().toast("Bridge is not running. The change is saved and will go through when it is back.", "info");
+    void get().refreshPending();
+  };
+
+  const folderKind = (row: Pick<Row, "account" | "folder">): FolderKind | undefined =>
+    get().foldersBy[row.account]?.find((f) => f.path === row.folder)?.kind;
+
+  const updateBadge = () => {
+    if (!isMainWindow) return;
+    const s = get();
+    const unread = s.accounts.reduce((n, a) => n + (folderByKind(s.foldersBy[a.id], "inbox")?.unread ?? 0), 0);
+    void api.setUnread(unread).catch(() => {});
+  };
+
+  /** Mail from blocked senders never gets to sit in an inbox. */
+  const enforceBlocked = async () => {
+    const s = get();
+    if (!s.settings.blockedSenders.length) return;
+    const blocked = new Set(s.settings.blockedSenders);
+    const hits = s.messages.filter((m) => folderKind(m) === "inbox" && blocked.has(m.from.email.toLowerCase()));
+    if (!hits.length) return;
+    dropFromView(hits);
+    for (const g of groupByFolder(hits)) {
+      const spam = folderByKind(s.foldersBy[g.account], "spam");
+      if (spam) await api.move(g.account, g.folder, g.rows.map((r) => r.uid), spam.path).catch(() => {});
+    }
+  };
+
+  /**
+   * After the list is refreshed the open conversation may have a new newest message, which
+   * changes the key the list knows it by. Find it again so it stays highlighted and complete.
+   */
+  const reanchor = () => {
+    const s = get();
+    if (!s.openKey) return;
+    const convs = visibleConversations(s);
+    const known = new Set(s.thread.map(rowKey));
+    const conv = convs.find((c) => c.key === s.openKey) ?? convs.find((c) => c.rows.some((r) => known.has(rowKey(r))));
+    if (!conv) return;
+    const grew = conv.rows.some((r) => !known.has(rowKey(r)));
+    if (conv.key === s.openKey && !grew) return;
+    set({ openKey: conv.key, selected: conv.rows.map(rowKey) });
+    if (!s.settings.conversations) return set({ thread: [...conv.rows].reverse() });
+    const newest = conv.newest;
+    const drafts = folderByKind(s.foldersBy[newest.account], "drafts")?.path ?? null;
+    void api.thread(newest.account, newest.threadId, newest.folder, drafts).then((full) => {
+      if (get().openKey === conv.key && full.length) set({ thread: full });
+    }).catch(() => {});
+  };
+
+  const loadCached = async (): Promise<Row[]> => {
+    const lists = await Promise.all(viewSources().map((v) => api.cached(v.account, v.folder, get().limit).catch(() => [] as Row[])));
+    return lists.flat().sort(byDate);
+  };
+
+  return {
+    ready: false,
+    accounts: [],
+    accountId: null,
+    foldersBy: {},
+    folders: [],
+    folderPath: "INBOX",
+    messages: [],
+    total: 0,
+    limit: PAGE,
+    syncing: false,
+    offline: null,
+    pending: 0,
+    selected: [],
+    openKey: null,
+    thread: [],
+    detail: null,
+    filter: "all",
+    query: "",
+    scope: "folder",
+    results: null,
+    searching: false,
+    settings: defaultSettings,
+    draft: null,
+    panel: null,
+    linkPrompt: null,
+    toasts: [],
+
+    async init() {
+      try {
+        const raw = await api.getSettings();
+        if (raw) set({ settings: { ...defaultSettings, ...JSON.parse(raw) } });
+      } catch {
+        // First run or unreadable settings: defaults are fine.
+      }
+      const { settings } = get();
+      applyTheme(settings.theme, settings.density);
+      window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+        const s = get().settings;
+        applyTheme(s.theme, s.density);
+      });
+      await get().reloadAccounts();
+      void get().refreshPending();
+      set({ ready: true });
+    },
+
+    async boot(account) {
+      try {
+        const raw = await api.getSettings();
+        if (raw) set({ settings: { ...defaultSettings, ...JSON.parse(raw) } });
+      } catch {
+        // Defaults are fine.
+      }
+      const { settings } = get();
+      applyTheme(settings.theme, settings.density);
+      const accounts = await api.accounts();
+      set({ accounts, accountId: accounts.some((a) => a.id === account) ? account : (accounts[0]?.id ?? null) });
+      await get().refreshFolders(get().accountId ?? undefined);
+      set({ ready: true });
+    },
+
+    async reloadAccounts(selectId) {
+      const accounts = await api.accounts();
+      set({ accounts });
+      const current = get().accountId;
+      const target = selectId ?? (accounts.some((a) => a.id === current) ? current : accounts[0]?.id);
+      if (!target) {
+        set({ accountId: null, folders: [], messages: [], detail: null, openKey: null, thread: [] });
+        return;
+      }
+      // The other accounts' folders are needed for the combined inbox and the unread badge.
+      for (const a of accounts) if (a.id !== target) void get().refreshFolders(a.id);
+      if (target !== current || selectId) await get().selectAccount(target);
+    },
+
+    async selectAccount(id) {
+      set({
+        accountId: id, folders: get().foldersBy[id] ?? [], messages: [], total: 0, detail: null, openKey: null, thread: [],
+        selected: [], offline: null,
+      });
+      void get().refreshFolders(id).then(() => get().syncBackground(id));
+      await get().openFolder("INBOX");
+    },
+
+    async refreshFolders(account) {
+      const id = account ?? get().accountId;
+      if (!id) return;
+      try {
+        const folders = await api.folders(id);
+        set((s) => ({
+          foldersBy: { ...s.foldersBy, [id]: folders },
+          ...(s.accountId === id ? { folders, offline: null } : {}),
+        }));
+        updateBadge();
+      } catch (e) {
+        if (get().accountId === id) set({ offline: errorText(e) });
+      }
+    },
+
+    async openFolder(path) {
+      if (!get().accountId) return;
+      set({
+        folderPath: path, limit: PAGE, selected: [], openKey: null, thread: [], detail: null,
+        query: "", results: null, filter: "all", scope: "folder", messages: [], total: 0,
+      });
+      const key = viewKey();
+      const cached = await loadCached();
+      if (viewKey() === key) set({ messages: cached });
+      await get().sync();
+    },
+
+    async sync() {
+      const sources = viewSources();
+      if (!sources.length) return [];
+      const key = viewKey();
+      set({ syncing: true });
+      try {
+        const results = await Promise.all(sources.map((v) => api.sync(v.account, v.folder, get().limit)));
+        const fresh = results.flatMap((r) => r.messages.filter((m) => r.newUids.includes(m.uid)));
+        if (viewKey() === key) {
+          set({ messages: results.flatMap((r) => r.messages).sort(byDate), total: results.reduce((n, r) => n + r.total, 0), offline: null });
+          reanchor();
+          await enforceBlocked();
+        }
+        if (results.some((r) => r.rejected > 0)) {
+          get().toast("A change made while Bridge was away was refused by the server. Any unsent message is in Drafts.", "error");
+        }
+        void get().refreshPending();
+        return fresh;
+      } catch (e) {
+        if (viewKey() === key) set({ offline: errorText(e) });
+        return [];
+      } finally {
+        if (viewKey() === key) set({ syncing: false });
+      }
+    },
+
+    /** Keep Sent and the label folders fresh; they feed conversations and label chips. */
+    async syncBackground(account) {
+      const id = account ?? get().accountId;
+      const folders = id ? get().foldersBy[id] : undefined;
+      if (!id || !folders) return;
+      // All Mail fills in the parts of a conversation that were archived or filed elsewhere.
+      const wanted = folders.filter((f) => f.kind === "sent" || f.kind === "all" || f.kind === "label").slice(0, 60).map((f) => f.path);
+      if (!wanted.length) return;
+      const key = viewKey();
+      try {
+        await api.syncBackground(id, wanted, 300);
+        // Pick up label chips for what is on screen.
+        if (viewKey() === key && !get().syncing) {
+          const cached = await loadCached();
+          if (viewKey() === key && cached.length) {
+            set({ messages: cached });
+            reanchor();
+          }
+        }
+      } catch {
+        // Offline; the banner already says so.
+      }
+    },
+
+    async loadMore() {
+      set((s) => ({ limit: s.limit + PAGE }));
+      await get().sync();
+    },
+
+    async open(conv) {
+      const { settings } = get();
+      const key = conv.key;
+      // Start with what the list already has so the reader appears at once.
+      // Clicking the conversation that is already open must not throw away what is loaded.
+      const same = get().openKey === key;
+      set({ openKey: key, selected: conv.rows.map(rowKey), thread: same ? get().thread : [...conv.rows].reverse(), detail: same ? get().detail : null });
+
+      const newest = conv.newest;
+      const kind = folderKind(newest);
+      if (settings.conversations && kind !== "drafts") {
+        try {
+          const drafts = folderByKind(get().foldersBy[newest.account], "drafts")?.path ?? null;
+          const full = await api.thread(newest.account, newest.threadId, newest.folder, drafts);
+          if (get().openKey === key && full.length >= conv.rows.length) set({ thread: full });
+        } catch {
+          // The rows from the list are enough to read the conversation.
+        }
+      }
+      const unread = conv.rows.filter((r) => !r.seen);
+      if (unread.length && settings.markReadOnOpen && get().openKey === key) void get().setFlag(unread, "seen", true);
+    },
+
+    closeMessage() {
+      set({ openKey: null, thread: [], detail: null, selected: [] });
+    },
+
+    setDetail(detail) {
+      set({ detail });
+    },
+
+    setSelected(keys) {
+      set({ selected: keys });
+    },
+
+    step(delta) {
+      const s = get();
+      const list = visibleConversations(s);
+      if (!list.length) return;
+      const at = list.findIndex((c) => c.key === s.openKey);
+      const next = list[Math.min(list.length - 1, Math.max(0, at + delta))];
+      if (next && next.key !== s.openKey) void s.open(next);
+    },
+
+    async setFlag(rows, flag, value) {
+      if (!rows.length) return;
+      patchRows(rows, () => (flag === "seen" ? { seen: value } : { flagged: value }));
+      try {
+        let queued = false;
+        for (const g of groupByFolder(rows)) {
+          queued = (await api.setFlag(g.account, g.folder, g.rows.map((r) => r.uid), flag, value)) || queued;
+        }
+        if (queued) void get().refreshPending();
+        else for (const account of new Set(rows.map((r) => r.account))) void get().refreshFolders(account);
+      } catch (e) {
+        patchRows(rows, () => (flag === "seen" ? { seen: !value } : { flagged: !value }));
+        fail(e);
+      }
+    },
+
+    async moveRows(rows, target, done) {
+      const foldersBy = get().foldersBy;
+      const jobs = groupByFolder(rows)
+        .map((g) => ({ ...g, dest: "path" in target ? target.path : folderByKind(foldersBy[g.account], target.kind)?.path }))
+        .filter((g): g is typeof g & { dest: string } => !!g.dest && g.dest !== g.folder);
+      if (!jobs.length) {
+        if (!("path" in target)) fail(`This account has no ${target.kind} folder.`);
+        return;
+      }
+      const moving = jobs.flatMap((j) => j.rows);
+      dropFromView(moving);
+
+      let queued = false;
+      try {
+        for (const j of jobs) queued = (await api.move(j.account, j.folder, j.rows.map((r) => r.uid), j.dest)) || queued;
+      } catch (e) {
+        fail(e);
+        void get().sync();
+        return;
+      }
+      const accounts = new Set(jobs.map((j) => j.account));
+      if (queued) return queuedNote();
+      for (const account of accounts) void get().refreshFolders(account);
+
+      const text = moving.length === 1 ? done : `${plural(moving.length, "message")}: ${done.toLowerCase()}`;
+      // Undo finds the messages again by Message-ID, so it needs every one to have an ID.
+      const canUndo = moving.every((r) => r.messageId);
+      get().toast(text, "ok", {
+        ttl: 7000,
+        action: canUndo
+          ? {
+              label: "Undo",
+              run: () =>
+                void (async () => {
+                  try {
+                    for (const j of jobs) await api.undoMove(j.account, j.dest, j.folder, j.rows.map((r) => r.messageId));
+                    await get().sync();
+                    for (const account of accounts) void get().refreshFolders(account);
+                  } catch (e) {
+                    fail(e);
+                  }
+                })(),
+            }
+          : undefined,
+      });
+    },
+
+    async archive(rows) {
+      await get().moveRows(rows, { kind: "archive" }, "Archived");
+    },
+
+    async trash(rows) {
+      if (!rows.length) return;
+      // In Trash and Spam delete means gone for good; in a label it only removes the label.
+      const final = rows.filter((r) => {
+        const kind = folderKind(r);
+        return kind === "trash" || kind === "spam" || kind === "label" || !folderByKind(get().foldersBy[r.account], "trash");
+      });
+      const rest = rows.filter((r) => !final.includes(r));
+      if (final.length) {
+        const fromLabel = final.every((r) => folderKind(r) === "label");
+        dropFromView(final);
+        try {
+          let queued = false;
+          for (const g of groupByFolder(final)) queued = (await api.remove(g.account, g.folder, g.rows.map((r) => r.uid))) || queued;
+          if (queued) queuedNote();
+          else {
+            get().toast(fromLabel ? "Label removed" : "Deleted permanently", "ok");
+            for (const account of new Set(final.map((r) => r.account))) void get().refreshFolders(account);
+          }
+        } catch (e) {
+          fail(e);
+          void get().sync();
+        }
+      }
+      if (rest.length) await get().moveRows(rest, { kind: "trash" }, "Moved to Trash");
+    },
+
+    async spam(rows) {
+      const inSpam = rows.filter((r) => folderKind(r) === "spam");
+      const others = rows.filter((r) => !inSpam.includes(r));
+      if (inSpam.length) await get().moveRows(inSpam, { kind: "inbox" }, "Moved to Inbox");
+      if (others.length) await get().moveRows(others, { kind: "spam" }, "Marked as spam");
+    },
+
+    async applyLabel(rows, label) {
+      const account = get().accounts.find((a) => get().foldersBy[a.id]?.includes(label))?.id ?? get().accountId;
+      const mine = rows.filter((r) => r.account === account && !r.labels.includes(label.name));
+      if (!account || !mine.length) return;
+      patchRows(mine, (r) => ({ labels: [...r.labels, label.name].sort((a, b) => a.localeCompare(b)) }));
+      try {
+        let queued = false;
+        for (const g of groupByFolder(mine)) queued = (await api.copy(g.account, g.folder, g.rows.map((r) => r.uid), label.path)) || queued;
+        if (queued) queuedNote();
+        else {
+          get().toast(`Labelled "${label.name}"`, "ok");
+          void get().refreshFolders(account);
+        }
+      } catch (e) {
+        patchRows(mine, (r) => ({ labels: r.labels.filter((l) => l !== label.name) }));
+        fail(e);
+      }
+    },
+
+    async removeLabel(row, name) {
+      const label = get().foldersBy[row.account]?.find((f) => f.kind === "label" && f.name === name);
+      if (!label || !row.messageId) return;
+      // Every copy of this message in view loses the chip, not only the row that was clicked.
+      const same = [...get().messages, ...(get().results ?? []), ...get().thread].filter((r) => r.account === row.account && r.messageId === row.messageId);
+      patchRows(same, (r) => ({ labels: r.labels.filter((l) => l !== name) }));
+      try {
+        await api.removeLabel(row.account, label.path, row.messageId);
+        void get().refreshFolders(row.account);
+      } catch (e) {
+        patchRows(same, (r) => ({ labels: [...r.labels, name] }));
+        fail(e);
+      }
+    },
+
+    async markAllRead() {
+      patchRows(get().messages, () => ({ seen: true }));
+      try {
+        for (const v of viewSources()) await api.markAllRead(v.account, v.folder);
+        for (const v of viewSources()) void get().refreshFolders(v.account);
+      } catch (e) {
+        fail(e);
+        void get().sync();
+      }
+    },
+
+    async emptyFolder() {
+      const { accountId: id, folderPath } = get();
+      if (!id || folderPath === ALL_INBOXES) return;
+      try {
+        const n = await api.emptyFolder(id, folderPath);
+        set({ messages: [], results: null, total: 0, openKey: null, thread: [], detail: null, selected: [] });
+        get().toast(n ? `${plural(n, "message")} deleted` : "Already empty", "ok");
+        void get().refreshFolders();
+      } catch (e) {
+        fail(e);
+      }
+    },
+
+    async blockSender(email, row) {
+      const address = email.trim().toLowerCase();
+      if (!address) return;
+      const { settings } = get();
+      if (!settings.blockedSenders.includes(address)) get().updateSettings({ blockedSenders: [...settings.blockedSenders, address] });
+      get().toast(`Blocked ${address}. New mail from them goes to Spam.`, "ok");
+      if (row && folderKind(row) !== "spam") await get().moveRows([row], { kind: "spam" }, "Marked as spam");
+      await enforceBlocked();
+    },
+
+    setFilter(filter) {
+      set({ filter });
+    },
+
+    setScope(scope) {
+      set({ scope });
+      void get().search(get().query);
+    },
+
+    async search(q) {
+      set({ query: q });
+      if (!q.trim()) {
+        set({ results: null, searching: false, scope: "folder" });
+        return;
+      }
+      const everywhere = get().scope === "everywhere";
+      try {
+        const lists = await Promise.all(viewSources().map((v) => api.searchLocal(v.account, everywhere ? null : v.folder, q)));
+        if (get().query === q) set({ results: lists.flat().sort(byDate) });
+      } catch (e) {
+        fail(e);
+      }
+    },
+
+    async searchServer() {
+      const { query, scope, foldersBy } = get();
+      if (!query.trim()) return;
+      set({ searching: true });
+      try {
+        const lists = await Promise.all(
+          viewSources().map((v) => {
+            // "Everywhere" on the server means All Mail, which Bridge keeps for exactly this.
+            const all = scope === "everywhere" ? folderByKind(foldersBy[v.account], "all")?.path : undefined;
+            return api.searchServer(v.account, all ?? v.folder, query);
+          }),
+        );
+        if (get().query === query) set({ results: lists.flat().sort(byDate) });
+      } catch (e) {
+        fail(e);
+      } finally {
+        set({ searching: false });
+      }
+    },
+
+    updateSettings(patch) {
+      const settings = { ...get().settings, ...patch };
+      set({ settings });
+      applyTheme(settings.theme, settings.density);
+      void api.setSettings(JSON.stringify(settings)).catch(() => {});
+    },
+
+    setPanel(panel) {
+      set({ panel });
+    },
+
+    setLinkPrompt(linkPrompt) {
+      set({ linkPrompt });
+    },
+
+    compose(d) {
+      const s = get();
+      const account = s.accounts.find((a) => a.id === (d.accountId ?? s.accountId));
+      if (!account) return;
+      set({
+        draft: {
+          key: ++draftKey,
+          accountId: account.id,
+          from: account.addresses[0] ?? "",
+          to: [], cc: [], bcc: [], subject: "", html: "", attachments: [], references: [],
+          ...d,
+        },
+      });
+    },
+
+    closeComposer() {
+      set({ draft: null });
+    },
+
+    /** Hold the message for a few seconds so Send can still be undone, then hand it to Bridge. */
+    deliver(draft, outgoing) {
+      const wait = get().settings.undoSeconds * 1000;
+      const drafts = folderByKind(get().foldersBy[draft.accountId], "drafts");
+      const fromDrafts = draft.draftUid !== undefined && drafts ? { folder: drafts.path, uid: draft.draftUid } : undefined;
+      set({ draft: null });
+
+      const go = async () => {
+        const sending = get().toast("Sending...", "info", { busy: true });
+        try {
+          const queued = await api.send(draft.accountId, outgoing, draft.repliedTo, fromDrafts);
+          get().dismissToast(sending);
+          if (queued) {
+            get().toast("Bridge is not running. Your message will be sent as soon as it is back.", "info");
+            void get().refreshPending();
+          } else {
+            get().toast("Message sent", "ok");
+          }
+          const replied = draft.repliedTo;
+          if (replied) patchRows(get().thread.concat(get().messages).filter((r) => r.account === draft.accountId && r.folder === replied.folder && r.uid === replied.uid), () => ({ answered: true }));
+          void get().refreshFolders(draft.accountId);
+          void get().syncBackground(draft.accountId);
+        } catch (e) {
+          get().dismissToast(sending);
+          fail(e);
+          set({ draft: { ...draft, key: ++draftKey } });
+        }
+      };
+
+      if (wait <= 0) return void go();
+      let cancelled = false;
+      const pending = get().toast("Sending in a moment", "info", {
+        busy: true,
+        action: {
+          label: "Undo",
+          run: () => {
+            cancelled = true;
+            set({ draft: { ...draft, key: ++draftKey } });
+          },
+        },
+      });
+      window.setTimeout(() => {
+        get().dismissToast(pending);
+        if (!cancelled) void go();
+      }, wait);
+    },
+
+    async refreshPending() {
+      try {
+        set({ pending: await api.outboxCount() });
+      } catch {
+        // Not worth surfacing.
+      }
+    },
+
+    toast(text, kind = "info", extra = {}) {
+      const id = ++toastId;
+      set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, kind, action: extra.action, busy: extra.busy }] }));
+      // Spinner toasts are dismissed by whoever raised them; the rest time out.
+      const ttl = extra.ttl ?? (extra.busy ? 0 : kind === "error" ? 7000 : 3200);
+      if (ttl) window.setTimeout(() => get().dismissToast(id), ttl);
+      return id;
+    },
+
+    dismissToast(id) {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    },
+  };
+});
+
+export function currentAccount(s: Pick<State, "accounts" | "accountId">): Account | undefined {
+  return s.accounts.find((a) => a.id === s.accountId);
+}
+
+export function accountOf(s: Pick<State, "accounts">, id: string): Account | undefined {
+  return s.accounts.find((a) => a.id === id);
+}
