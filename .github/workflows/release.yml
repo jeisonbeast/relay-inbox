@@ -129,25 +129,27 @@ jobs:
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           releaseBody: ${{ needs.prepare.outputs.notes }}
-          updaterJsonPreferNsis: true
+          # latest.json is written once by the publish job below. Three jobs writing it at the
+          # same time ended up with only one platform in it.
+          uploadUpdaterJson: false
           args: ${{ matrix.args }}
 
   publish:
     needs: [prepare, build]
-    # Windows is the platform that must succeed. A macOS or Linux hiccup should not hold the release back.
+    # Windows is the platform that must succeed. A macOS or Linux hiccup should not hold the
+    # release back, so this runs even when one of the builds failed and decides for itself.
     if: always() && needs.prepare.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Publish if the Windows installer is there
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Write latest.json and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="v${{ needs.prepare.outputs.version }}"
-          assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          echo "$assets"
-          if echo "$assets" | grep -q -- '-setup.exe$' && echo "$assets" | grep -q '^latest.json$'; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
-          else
-            echo "::error::The Windows installer or latest.json is missing. The release stays a draft."
-            exit 1
-          fi
+          version="${{ needs.prepare.outputs.version }}"
+          node scripts/release-notes.mjs "$version" > notes.md
+          node scripts/publish-release.mjs "${{ needs.prepare.outputs.release_id }}" "$version" notes.md

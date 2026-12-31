@@ -134,7 +134,7 @@ src-tauri/src/
 2. Write what changed under the new heading in `CHANGELOG.md`
 3. Commit and push to `main`
 
-The release workflow builds the installers, signs the update files and publishes the release with the changelog section as its notes. The app shows the same text when it offers the update and again after it has updated. A push that does not change the version number does not release anything, and the workflow refuses to release a version that has no changelog entry.
+The release workflow builds the installers, signs the update files, writes `latest.json` for the in-app updater and publishes the release with the changelog section as its notes. The app shows the same text when it offers the update and again after it has updated. A push that does not change the version number does not release anything, and the workflow refuses to release a version that has no changelog entry.
 
 The workflow needs one repository secret, `TAURI_SIGNING_PRIVATE_KEY`, holding the update signing key that matches the public key in `src-tauri/tauri.conf.json`.
 
