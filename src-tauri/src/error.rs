@@ -4,9 +4,9 @@ use serde::Serialize;
 pub enum Error {
     #[error("{0}")]
     Msg(String),
-    #[error("Could not reach Proton Mail Bridge. Make sure Bridge is running and signed in.")]
+    #[error("Could not reach the mail server. For a Proton account, make sure Proton Mail Bridge is running and signed in.")]
     BridgeOffline,
-    #[error("Bridge rejected the username or password. Copy them again from Bridge > Mailbox details.")]
+    #[error("The server rejected the username or password. Proton: copy both again from Bridge > Mailbox details. Gmail, iCloud, Yahoo and Fastmail: use an app password, not your normal one.")]
     BadCredentials,
     #[error("Mail server error: {0}")]
     Imap(String),

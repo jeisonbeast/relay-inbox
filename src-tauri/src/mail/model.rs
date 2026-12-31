@@ -23,6 +23,38 @@ pub struct Account {
     /// Signatures per sending address (lowercase address -> signature).
     #[serde(default)]
     pub signatures: std::collections::HashMap<String, String>,
+    /// Who hosts the mailbox: "proton" (through Bridge), "gmail", "icloud", "yahoo", "fastmail"
+    /// or "other". Accounts saved before other providers existed have none and are Proton.
+    #[serde(default)]
+    pub provider: String,
+    /// Outgoing server, when it is not the same machine as the incoming one.
+    #[serde(default)]
+    pub smtp_host: String,
+    /// "starttls" or "ssl" for the outgoing server. Empty means the same as incoming.
+    #[serde(default)]
+    pub smtp_security: String,
+}
+
+impl Account {
+    /// Proton through Bridge: mail lives under Folders/ and Labels/, and Bridge files sent
+    /// mail by itself.
+    pub fn is_bridge(&self) -> bool {
+        self.provider.is_empty() || self.provider == "proton"
+    }
+
+    pub fn smtp_host(&self) -> &str {
+        if self.smtp_host.trim().is_empty() { &self.host } else { self.smtp_host.trim() }
+    }
+
+    pub fn smtp_security(&self) -> &str {
+        if self.smtp_security.is_empty() { &self.security } else { &self.smtp_security }
+    }
+
+    /// Gmail and Bridge put what you send into Sent themselves. Everyone else expects the
+    /// mail program to do it.
+    pub fn files_sent_itself(&self) -> bool {
+        self.is_bridge() || self.provider == "gmail"
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

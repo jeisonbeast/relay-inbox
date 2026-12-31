@@ -239,7 +239,7 @@ export function MessageList() {
       {!s.offline && s.pending > 0 && (
         <div className="offline is-quiet">
           <CloudOff size={15} />
-          <span>Finishing {plural(s.pending, "change")} made while Bridge was away.</span>
+          <span>Finishing {plural(s.pending, "change")} made while offline.</span>
         </div>
       )}
 

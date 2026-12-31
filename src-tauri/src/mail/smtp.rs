@@ -1,4 +1,4 @@
-//! Building and sending outgoing mail through Bridge's SMTP port.
+//! Building and sending outgoing mail over SMTP.
 
 use super::imap_client::is_local;
 use super::model::{Account, Outgoing};
@@ -133,15 +133,16 @@ pub fn message_id_of(message: &Message) -> String {
 }
 
 pub fn send(account: &Account, password: &str, message: &Message) -> Result<()> {
-    let mut tls = TlsParameters::builder(account.host.clone());
-    if is_local(&account.host) {
+    let host = account.smtp_host().to_string();
+    let mut tls = TlsParameters::builder(host.clone());
+    if is_local(&host) {
         // Same reasoning as on the IMAP side: Bridge's loopback certificate is self-signed.
         tls = tls.dangerous_accept_invalid_certs(true).dangerous_accept_invalid_hostnames(true);
     }
     let tls = tls.build().map_err(|e| Error::Smtp(e.to_string()))?;
-    let transport = SmtpTransport::builder_dangerous(&account.host)
+    let transport = SmtpTransport::builder_dangerous(&host)
         .port(account.smtp_port)
-        .tls(if account.security == "ssl" { Tls::Wrapper(tls) } else { Tls::Required(tls) })
+        .tls(if account.smtp_security() == "ssl" { Tls::Wrapper(tls) } else { Tls::Required(tls) })
         .credentials(Credentials::new(account.username.clone(), password.to_string()))
         .timeout(Some(std::time::Duration::from_secs(120)))
         .build();
@@ -155,7 +156,7 @@ pub fn send(account: &Account, password: &str, message: &Message) -> Result<()> 
             source = inner.source();
         }
         let lower = text.to_lowercase();
-        if lower.contains("refused") || lower.contains("unreachable") || lower.contains("timed out") {
+        if lower.contains("refused") || lower.contains("unreachable") || lower.contains("timed out") || lower.contains("lookup") || lower.contains("resolve") {
             Error::BridgeOffline
         } else {
             Error::Smtp(text)
@@ -172,7 +173,7 @@ mod tests {
         Account {
             id: "a".into(), name: "Personal".into(), display_name: "Sam Doe".into(), username: "sam@example.com".into(),
             host: "127.0.0.1".into(), imap_port: 1143, smtp_port: 1025, security: "starttls".into(),
-            addresses: vec!["sam@example.com".into()], signature: String::new(), signatures: Default::default(),
+            addresses: vec!["sam@example.com".into()], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(),
         }
     }
 

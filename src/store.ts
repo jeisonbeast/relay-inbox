@@ -184,7 +184,7 @@ export const useMail = create<State>((set, get) => {
   };
 
   const queuedNote = () => {
-    get().toast("Bridge is not running. The change is saved and will go through when it is back.", "info");
+    get().toast("The mail server can't be reached. The change is saved and will go through when it is back.", "info");
     void get().refreshPending();
   };
 
@@ -364,7 +364,7 @@ export const useMail = create<State>((set, get) => {
           await enforceBlocked();
         }
         if (results.some((r) => r.rejected > 0)) {
-          get().toast("A change made while Bridge was away was refused by the server. Any unsent message is in Drafts.", "error");
+          get().toast("A change made while offline was refused by the server. Any unsent message is in Drafts.", "error");
         }
         void get().refreshPending();
         return fresh;
@@ -709,7 +709,7 @@ export const useMail = create<State>((set, get) => {
           const queued = await api.send(draft.accountId, outgoing, draft.repliedTo, fromDrafts);
           get().dismissToast(sending);
           if (queued) {
-            get().toast("Bridge is not running. Your message will be sent as soon as it is back.", "info");
+            get().toast("The mail server can't be reached. Your message will be sent as soon as it is back.", "info");
             void get().refreshPending();
           } else {
             get().toast("Message sent", "ok");

@@ -4,7 +4,7 @@
 
 # Relay Inbox
 
-A desktop mail client for Proton Mail. It talks to [Proton Mail Bridge](https://proton.me/mail/bridge) on your own machine, so your mail stays end-to-end encrypted with Proton and nothing goes through a server of mine.
+A desktop mail client built around Proton Mail. It talks to [Proton Mail Bridge](https://proton.me/mail/bridge) on your own machine, so your mail stays end-to-end encrypted with Proton and nothing goes through a server of mine. Gmail, iCloud, Yahoo, Fastmail and any other IMAP/SMTP mailbox can sit next to it and get the same privacy tools.
 
 I built it because I wanted the privacy tools from Proton's web app (tracker blocking, clean links) in a native window that opens fast and gets out of the way.
 
@@ -83,6 +83,20 @@ After that the app keeps itself up to date. It checks GitHub when it starts, sho
 
 The defaults (`127.0.0.1`, IMAP 1143, SMTP 1025, STARTTLS) match Bridge out of the box. If you changed them in Bridge, open "Connection details" in the account form.
 
+### Other providers
+
+Pick the provider at the top of the account form. The servers are filled in for you; what you need is an **app password**, because none of these accept your normal password from a mail app.
+
+| Provider | Where the app password comes from |
+| --- | --- |
+| Gmail | Google Account > Security, with 2-Step Verification on, then `myaccount.google.com/apppasswords` |
+| iCloud | `account.apple.com` > Sign-In and Security > App-Specific Passwords |
+| Yahoo | Yahoo Account Security > Generate app password |
+| Fastmail | Settings > Privacy & Security > App passwords |
+| Other | Enter the incoming (IMAP) and outgoing (SMTP) servers your provider lists |
+
+Outlook, Hotmail and Microsoft 365 are not supported yet. Microsoft switched off passwords and app passwords for mail apps and only accepts its own sign-in window.
+
 ## Building from source
 
 You need Node 22 or newer, Rust (stable) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your system.
@@ -145,12 +159,13 @@ The workflow needs one repository secret, `TAURI_SIGNING_PRIVATE_KEY`, holding t
 - Blocking a sender happens in Relay Inbox, not in your Proton account. Proton's own block list, filters and auto-reply are not reachable through Bridge.
 - Conversations are built from the mail Relay Inbox has downloaded: the folder you are in, Sent, your labels and the most recent part of All Mail. A very old message filed away long ago may be missing from a thread until that folder has been opened once.
 - Label chips appear once the label folders have been fetched, a few seconds after the first start.
-- The image proxy takes an HTTP or SOCKS5 address (Settings > Privacy). Relay Inbox does not contain a VPN client: if you use a VPN such as Proton VPN, run its app on the computer and pictures loaded directly go through it like everything else. A local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`) both work as proxies.
+- The image proxy takes an HTTP or SOCKS5 address (Settings > Privacy). Relay Inbox does not contain a VPN client, because opening a tunnel needs administrator rights and a network driver. Settings > Privacy > "Use Proton VPN for this" builds a one-line Docker command ([Gluetun](https://github.com/qdm12/gluetun)) from your Proton VPN OpenVPN username and password; it runs the tunnel and hands it to Relay Inbox as a proxy on `127.0.0.1:8888`. Or run the Proton VPN app on the computer, which covers everything. A local Tor service (`socks5://127.0.0.1:9050`) or an SSH tunnel to a server of your own (`ssh -D 1080 you@server`, then `socks5://127.0.0.1:1080`) both work as proxies.
 - On Linux the tray icon needs `libayatana-appindicator3`. Without it Relay Inbox runs as a normal window.
 
 ## Not there yet
 
 - Languages other than English
+- Outlook, Hotmail and Microsoft 365 (needs Microsoft's sign-in window)
 - Encrypted-to-outside and expiring messages (Bridge does not expose them)
 - Code signing for the Windows and macOS installers
 

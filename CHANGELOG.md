@@ -3,6 +3,21 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.2.0 — 2026-12-31
+
+### New
+- **Gmail, iCloud, Yahoo, Fastmail and any other IMAP/SMTP mailbox** work next to Proton. Pick the provider when adding an account and the server settings fill themselves in; "Other" takes any incoming and outgoing server.
+- Setup steps for each provider on the first screen, including where to get the app password each one asks for.
+- On servers that do not file sent mail themselves, a copy of what you send is put in Sent.
+- Archive works on Gmail, which has no Archive folder: the message leaves the inbox and stays in All Mail.
+- **Proton VPN for pictures in mail**: Settings > Privacy has a short guide that turns your Proton VPN OpenVPN username and password into a small local proxy, so remote images load through the VPN.
+
+### Changed
+- Messages about a lost connection no longer assume the account is a Proton one.
+
+### Not yet
+- Outlook, Hotmail and Microsoft 365. Microsoft only accepts its own sign-in window, which is not built yet. The account form says so instead of failing with a password error.
+
 ## 0.1.0 — 2026-12-30
 
 First release.

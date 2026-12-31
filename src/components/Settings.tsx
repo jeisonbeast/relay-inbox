@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FileStack, Info, Palette, ShieldCheck, Trash2, Users, X } from "lucide-react";
+import { FileStack, Info, Palette, ShieldCheck, Trash2, Users, X, ChevronRight } from "lucide-react";
 import { api, errorText, isTauri } from "../api";
 import logo from "../assets/logo.svg";
 import { useMail } from "../store";
@@ -178,6 +178,28 @@ function Privacy() {
   const [proxyText, setProxyText] = useState(settings.imageProxy);
   const [proxyNote, setProxyNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [testing, setTesting] = useState(false);
+  const [vpnOpen, setVpnOpen] = useState(false);
+  const [vpnUser, setVpnUser] = useState("");
+  const [vpnPass, setVpnPass] = useState("");
+  const [vpnCountry, setVpnCountry] = useState("Netherlands");
+  const [copied, setCopied] = useState(false);
+  // Typed here only to build the command. Nothing in this box is saved or sent anywhere.
+  const quoted = (v: string, fallback: string) => `'${(v.trim() || fallback).replace(/'/g, "'\\''")}'`;
+  const vpnCommand = [
+    "docker run -d --name relay-inbox-vpn --restart unless-stopped",
+    "--cap-add=NET_ADMIN --device /dev/net/tun",
+    "-e VPN_SERVICE_PROVIDER=protonvpn",
+    `-e OPENVPN_USER=${quoted(vpnUser, "OPENVPN-USERNAME")}`,
+    `-e OPENVPN_PASSWORD=${quoted(vpnPass, "OPENVPN-PASSWORD")}`,
+    `-e SERVER_COUNTRIES=${quoted(vpnCountry, "Netherlands")}`,
+    "-e HTTPPROXY=on -p 127.0.0.1:8888:8888",
+    "qmcgaw/gluetun",
+  ].join(" ");
+  const useVpnProxy = () => {
+    setProxyText("http://127.0.0.1:8888");
+    setProxyNote(null);
+    update({ imageProxy: "http://127.0.0.1:8888" });
+  };
 
   const testProxy = async () => {
     setTesting(true);
@@ -241,6 +263,32 @@ function Privacy() {
         <button type="button" className="btn" disabled={!proxyText.trim() || testing} onClick={() => void testProxy()}>{testing ? "Testing..." : "Test"}</button>
       </div>
       {proxyNote && <p className={proxyNote.ok ? "form-ok" : "form-error"}>{proxyNote.text}</p>}
+      <button type="button" className={`disclosure${vpnOpen ? " is-open" : ""}`} onClick={() => setVpnOpen((v) => !v)}>
+        <ChevronRight size={14} />Use Proton VPN for this
+      </button>
+      {vpnOpen && (
+        <div className="vpn-help">
+          <p>A mail app cannot open a VPN tunnel by itself: that needs administrator rights and a network driver. A small Docker container can, using your Proton VPN OpenVPN username and password, and it offers the tunnel to Relay Inbox as a proxy. Only pictures in mail go through it, the rest of your computer is untouched.</p>
+          <ol>
+            <li>Sign in at account.protonvpn.com and find the section named OpenVPN / IKEv2 username. That username and password are not your Proton sign-in.</li>
+            <li>
+              Fill them in to build the command. They stay in this box and are not saved.
+              <div className="form-pair" style={{ marginTop: 8 }}>
+                <input className="field" value={vpnUser} onChange={(e) => setVpnUser(e.target.value)} placeholder="OpenVPN username" spellCheck={false} autoComplete="off" />
+                <input className="field" type="password" value={vpnPass} onChange={(e) => setVpnPass(e.target.value)} placeholder="OpenVPN password" autoComplete="off" />
+              </div>
+              <input className="field" style={{ marginTop: 8 }} value={vpnCountry} onChange={(e) => setVpnCountry(e.target.value)} placeholder="Country to exit from" spellCheck={false} />
+            </li>
+            <li>
+              Run it once in a terminal. Docker starts it again by itself after a restart.
+              <pre>{vpnCommand.replace(vpnPass.trim() ? quoted(vpnPass, "") : "\u0000", "'••••••••'")}</pre>
+              <button type="button" className="btn" onClick={() => void navigator.clipboard.writeText(vpnCommand).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800); })}>{copied ? "Copied" : "Copy command"}</button>
+              <button type="button" className="btn" onClick={useVpnProxy}>Use this proxy</button>
+            </li>
+            <li>Press Test above. The address it reports should be Proton VPN's, not yours.</li>
+          </ol>
+        </div>
+      )}
       <Item title="Show images automatically when the proxy is on" text="Senders can still tell that a picture was fetched, just not from where.">
         <Toggle label="Show images automatically through the proxy" checked={settings.proxyAutoLoad && !!settings.imageProxy} onChange={(proxyAutoLoad) => update({ proxyAutoLoad })} />
       </Item>
@@ -371,7 +419,7 @@ function About() {
     try {
       await api.clearCache();
       setStats({ messages: 0, bytes: 0 });
-      toast("Downloaded mail cleared. It will be fetched again from Bridge.", "ok");
+      toast("Downloaded mail cleared. It will be fetched again from the server.", "ok");
       void useMail.getState().sync();
     } catch (e) {
       toast(errorText(e), "error");

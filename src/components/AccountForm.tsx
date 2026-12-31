@@ -3,22 +3,31 @@ import { ChevronRight, CircleCheck, Eye, EyeOff } from "lucide-react";
 import { api, errorText } from "../api";
 import logo from "../assets/logo.svg";
 import { useMail } from "../store";
+import { PROVIDERS, provider as providerOf } from "../lib/providers";
+import type { ProviderId } from "../lib/providers";
 import type { Account, AccountInput } from "../types";
 
 const BLANK: Account = {
   id: "", name: "", displayName: "", username: "", host: "127.0.0.1", imapPort: 1143, smtpPort: 1025,
-  security: "starttls", addresses: [], signature: "", signatures: {},
+  security: "starttls", addresses: [], signature: "", signatures: {}, provider: "proton", smtpHost: "", smtpSecurity: "",
 };
 
 interface Props {
   account?: Account;
   onSaved: (a: Account) => void;
   onCancel?: () => void;
+  /** Told which provider is picked, so the first-run screen can show the matching steps. */
+  onProvider?: (id: ProviderId) => void;
 }
 
-export function AccountForm({ account, onSaved, onCancel }: Props) {
+export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
   const toast = useMail((s) => s.toast);
-  const [form, setForm] = useState<Account>(account ?? BLANK);
+  const [form, setForm] = useState<Account>(account ? { ...account, provider: account.provider || "proton" } : BLANK);
+  /** The address mail is sent from. The sign-in name is the same unless `login` says otherwise. */
+  const [email, setEmail] = useState(account ? (account.addresses[0] ?? account.username) : "");
+  const [login, setLogin] = useState(account && account.username.toLowerCase() !== (account.addresses[0] ?? "") ? account.username : "");
+  const who = providerOf(form.provider);
+  const custom = who.id === "other";
   const [password, setPassword] = useState("");
   const [reveal, setReveal] = useState(false);
   const [extra, setExtra] = useState((account?.addresses ?? []).slice(1).join("\n"));
@@ -35,13 +44,30 @@ export function AccountForm({ account, onSaved, onCancel }: Props) {
     setError("");
   };
 
+  const pick = (id: ProviderId) => {
+    setForm((f) => ({ ...f, provider: id, ...providerOf(id).server }));
+    if (id !== "other") setLogin("");
+    setAdvanced(id === "other");
+    setTested("");
+    setError("");
+    onProvider?.(id);
+  };
+
   const allAddresses = () => {
-    const primary = form.username.trim().toLowerCase();
+    const primary = email.trim().toLowerCase();
     const others = extra.split(/[\s,;]+/).map((a) => a.trim().toLowerCase()).filter((a) => a.includes("@") && a !== primary);
     return [primary, ...others].filter((a) => a.includes("@"));
   };
 
-  const input = (): AccountInput => ({ ...form, addresses: allAddresses(), password: password.trim() });
+  const input = (): AccountInput => ({
+    ...form,
+    username: (custom && login.trim()) || email.trim(),
+    host: form.host.trim(),
+    // Most providers name the two servers alike, so an empty outgoing server is guessed.
+    smtpHost: (form.smtpHost ?? "").trim() || (custom ? form.host.trim().replace(/^imap\./i, "smtp.") : ""),
+    addresses: allAddresses(),
+    password: password.trim(),
+  });
 
   const addresses = allAddresses();
   const editingOwn = sigFor !== "" && addresses.includes(sigFor);
@@ -51,7 +77,7 @@ export function AccountForm({ account, onSaved, onCancel }: Props) {
     else set("signature", value);
   };
 
-  const ready = form.username.includes("@") && (password.trim().length > 0 || !!account);
+  const ready = email.includes("@") && (password.trim().length > 0 || !!account) && (!custom || form.host.trim().length > 0);
 
   const run = async (mode: "test" | "save") => {
     setBusy(mode);
@@ -59,7 +85,7 @@ export function AccountForm({ account, onSaved, onCancel }: Props) {
     try {
       if (mode === "test") {
         const n = await api.testAccount(input());
-        setTested(`Connected. Bridge reports ${n} folders and labels.`);
+        setTested(who.id === "proton" ? `Connected. Bridge reports ${n} folders and labels.` : `Connected. Found ${n} folders.`);
       } else {
         const saved = await api.saveAccount(input());
         toast(account ? "Account updated" : "Account added", "ok");
@@ -80,20 +106,28 @@ export function AccountForm({ account, onSaved, onCancel }: Props) {
         if (ready) void run("save");
       }}
     >
+      {!account && (
+        <div className="provider-pick" role="radiogroup" aria-label="Mail provider">
+          {PROVIDERS.map((p) => (
+            <button key={p.id} type="button" role="radio" aria-checked={p.id === who.id} className={p.id === who.id ? "is-on" : ""} onClick={() => pick(p.id)}>{p.name}</button>
+          ))}
+        </div>
+      )}
+
       <label>
-        <span>Bridge username</span>
-        <input className="field" value={form.username} onChange={(e) => set("username", e.target.value)} placeholder="you@proton.me" spellCheck={false} autoComplete="off" data-autofocus />
+        <span>{who.id === "proton" ? "Bridge username" : "Email address"}</span>
+        <input className="field" value={email} onChange={(e) => { setEmail(e.target.value); setTested(""); setError(""); }} placeholder={who.example} spellCheck={false} autoComplete="off" data-autofocus />
       </label>
 
       <label>
-        <span>Bridge password</span>
+        <span>{who.passwordLabel}</span>
         <div className="field-with-btn">
           <input
             className="field"
             type={reveal ? "text" : "password"}
             value={password}
             onChange={(e) => { setPassword(e.target.value); setTested(""); setError(""); }}
-            placeholder={account ? "Leave empty to keep the saved password" : "Paste from Bridge, not your Proton password"}
+            placeholder={account ? "Leave empty to keep the saved password" : who.passwordHint}
             spellCheck={false}
             autoComplete="off"
           />
@@ -142,25 +176,58 @@ export function AccountForm({ account, onSaved, onCancel }: Props) {
       {advanced && (
         <div className="form-grid">
           <label>
-            <span>Host</span>
-            <input className="field" value={form.host} onChange={(e) => set("host", e.target.value)} spellCheck={false} />
+            <span>{who.id === "proton" ? "Host" : "Incoming server (IMAP)"}</span>
+            <input className="field" value={form.host} onChange={(e) => set("host", e.target.value)} placeholder={custom ? "imap.example.com" : ""} spellCheck={false} />
           </label>
           <label>
-            <span>IMAP port</span>
+            <span>{who.id === "proton" ? "IMAP port" : "Port"}</span>
             <input className="field" type="number" value={form.imapPort} onChange={(e) => set("imapPort", Number(e.target.value) || 0)} />
           </label>
-          <label>
-            <span>SMTP port</span>
-            <input className="field" type="number" value={form.smtpPort} onChange={(e) => set("smtpPort", Number(e.target.value) || 0)} />
-          </label>
-          <label>
+          {who.id === "proton" && (
+            <label>
+              <span>SMTP port</span>
+              <input className="field" type="number" value={form.smtpPort} onChange={(e) => set("smtpPort", Number(e.target.value) || 0)} />
+            </label>
+          )}
+          <label className={who.id === "proton" ? "" : "span-2"}>
             <span>Security</span>
             <select className="field" value={form.security} onChange={(e) => set("security", e.target.value as Account["security"])}>
               <option value="starttls">STARTTLS</option>
-              <option value="ssl">SSL</option>
+              <option value="ssl">SSL/TLS</option>
             </select>
           </label>
-          <p className="hint">These are Bridge's defaults. Only change them if Bridge shows different values under Settings &gt; Advanced.</p>
+          {who.id !== "proton" && (
+            <>
+              <label>
+                <span>Outgoing server (SMTP)</span>
+                <input className="field" value={form.smtpHost ?? ""} onChange={(e) => set("smtpHost", e.target.value)} placeholder={custom ? form.host.trim().replace(/^imap\./i, "smtp.") || "smtp.example.com" : ""} spellCheck={false} />
+              </label>
+              <label>
+                <span>Port</span>
+                <input className="field" type="number" value={form.smtpPort} onChange={(e) => set("smtpPort", Number(e.target.value) || 0)} />
+              </label>
+              <label className="span-2">
+                <span>Security</span>
+                <select className="field" value={form.smtpSecurity || form.security} onChange={(e) => set("smtpSecurity", e.target.value as Account["security"])}>
+                  <option value="starttls">STARTTLS</option>
+                  <option value="ssl">SSL/TLS</option>
+                </select>
+              </label>
+            </>
+          )}
+          {custom && (
+            <label className="span-all">
+              <span>Sign-in name <em>only if it is not your email address</em></span>
+              <input className="field" value={login} onChange={(e) => { setLogin(e.target.value); setTested(""); setError(""); }} spellCheck={false} autoComplete="off" />
+            </label>
+          )}
+          <p className="hint">
+            {who.id === "proton"
+              ? "These are Bridge's defaults. Only change them if Bridge shows different values under Settings > Advanced."
+              : custom
+                ? "The usual ports are 993 for incoming mail, and 465 (SSL/TLS) or 587 (STARTTLS) for outgoing."
+                : `These are ${who.name}'s published settings. They rarely need changing.`}
+          </p>
         </div>
       )}
 
@@ -180,22 +247,26 @@ export function AccountForm({ account, onSaved, onCancel }: Props) {
 /** First-run screen. */
 export function Welcome() {
   const reloadAccounts = useMail((s) => s.reloadAccounts);
+  const [id, setId] = useState<ProviderId>("proton");
+  const who = providerOf(id);
   return (
     <div className="welcome">
       <div className="welcome-side">
         <div className="brand"><img className="brand-mark" src={logo} alt="" />Relay Inbox</div>
-        <h1>Your Proton mailbox, on your desktop.</h1>
-        <p>Relay Inbox talks to Proton Mail Bridge running on this computer. Your mail stays encrypted with Proton and never passes through anyone else's server.</p>
-        <ol className="steps">
-          <li><strong>Open Proton Mail Bridge</strong> and sign in to your Proton account.</li>
-          <li><strong>Click your account</strong> in Bridge to see its mailbox details.</li>
-          <li><strong>Copy the username and password</strong> shown there into this form. The Bridge password is different from your Proton password.</li>
+        <h1>{id === "proton" ? "Your Proton mailbox, on your desktop." : "Your mail, without the tracking."}</h1>
+        <p>
+          {id === "proton"
+            ? "Relay Inbox talks to Proton Mail Bridge running on this computer. Your mail stays encrypted with Proton and never passes through anyone else's server."
+            : "Relay Inbox connects straight from this computer to your provider. Nothing passes through a server of ours, because there isn't one."}
+        </p>
+        <ol className="steps" key={id}>
+          {who.steps.map(([lead, rest]) => <li key={lead}><strong>{lead}</strong> {rest}</li>)}
         </ol>
-        <p className="welcome-note">The password is stored in your system keychain, not in a file.</p>
+        <p className="welcome-note">The password is stored in your system keychain, not in a file. You can add more accounts later.</p>
       </div>
       <div className="welcome-form">
         <h2>Connect your mailbox</h2>
-        <AccountForm onSaved={(a) => void reloadAccounts(a.id)} />
+        <AccountForm onSaved={(a) => void reloadAccounts(a.id)} onProvider={setId} />
       </div>
     </div>
   );

@@ -10,7 +10,7 @@ const account: Account = {
 };
 const work: Account = {
   id: "demo-work", name: "Studio", displayName: "Alex Rivera", username: "alex@riverastudio.example", host: "127.0.0.1",
-  imapPort: 1143, smtpPort: 1025, security: "starttls", addresses: ["alex@riverastudio.example"], signature: "", signatures: {},
+  imapPort: 1143, smtpPort: 1025, security: "starttls", addresses: ["alex@riverastudio.example"], signature: "", signatures: {}, provider: "proton",
 };
 const accounts = [account, work];
 

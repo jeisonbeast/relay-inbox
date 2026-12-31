@@ -7,6 +7,7 @@ import { api, errorText } from "../api";
 import { currentAccount, useMail } from "../store";
 import type { Folder, FolderKind } from "../types";
 import { newMessage } from "../lib/compose";
+import { isProton } from "../lib/providers";
 import { ALL_INBOXES } from "../lib/threads";
 import { dragged } from "./MessageList";
 import { Menu, Modal } from "./ui";
@@ -155,12 +156,17 @@ export function Sidebar() {
         {custom.map((f) => <FolderRow key={f.path} folder={f} onManage={(folder, mode) => setPrompt({ mode, folder })} />)}
         {!custom.length && <p className="nav-empty">No folders yet</p>}
 
-        <div className="nav-heading">
-          <span>Labels</span>
-          <button type="button" aria-label="New label" data-tip="New label" onClick={() => setPrompt({ mode: "create", kind: "label" })}><Plus size={14} /></button>
-        </div>
-        {labels.map((f) => <FolderRow key={f.path} folder={f} onManage={(folder, mode) => setPrompt({ mode, folder })} />)}
-        {!labels.length && <p className="nav-empty">No labels yet</p>}
+        {/* Labels are a Proton idea. On other servers everything is a folder. */}
+        {isProton(account) && (
+          <>
+            <div className="nav-heading">
+              <span>Labels</span>
+              <button type="button" aria-label="New label" data-tip="New label" onClick={() => setPrompt({ mode: "create", kind: "label" })}><Plus size={14} /></button>
+            </div>
+            {labels.map((f) => <FolderRow key={f.path} folder={f} onManage={(folder, mode) => setPrompt({ mode, folder })} />)}
+            {!labels.length && <p className="nav-empty">No labels yet</p>}
+          </>
+        )}
 
         {other.length > 0 && (
           <>

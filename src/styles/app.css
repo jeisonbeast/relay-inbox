@@ -899,6 +899,16 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; line-height:
 .form label em { font-style: normal; font-weight: 400; color: var(--faint); margin-left: 4px; }
 .form-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .form-grid { display: grid; grid-template-columns: 2fr 1fr 1fr 1.2fr; gap: 12px; padding: 12px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); }
+.form-grid .span-2 { grid-column: span 2; }
+.form-grid .span-all { grid-column: 1 / -1; }
+.provider-pick { display: flex; flex-wrap: wrap; gap: 6px; }
+.provider-pick button { height: 30px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12.5px; font-weight: 550; transition: background 0.12s, color 0.12s, border-color 0.12s; }
+.provider-pick button:hover { color: var(--text); border-color: var(--line-strong, var(--line)); }
+.provider-pick button.is-on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.vpn-help { margin-top: 10px; padding: 12px 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); font-size: 12.5px; line-height: 1.55; color: var(--muted); }
+.vpn-help ol { margin: 8px 0 0 18px; display: grid; gap: 6px; list-style: decimal; }
+.vpn-help pre { margin: 8px 0; padding: 10px 12px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line); font: 11.5px/1.5 var(--font-mono, ui-monospace, Menlo, Consolas, monospace); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.vpn-help .btn { margin-right: 8px; }
 .form-grid .hint { grid-column: 1 / -1; font-size: 12px; color: var(--faint); }
 .field-with-btn { position: relative; }
 .field-with-btn .field { padding-right: 36px; }

@@ -57,6 +57,15 @@ fn apply_remote(s: &AppState, account: &str, p: &Pending) -> Result<()> {
             smtp::send(&acc, &s.password(account)?, &message)?;
 
             // The mail is out. Housekeeping below must not turn a successful send into an error.
+            if !acc.files_sent_itself() {
+                let bytes = message.formatted();
+                let _ = s.with_session(account, Lane::Ui, |sess| {
+                    match imapc::list_folders(sess, false)?.into_iter().find(|f| f.kind == "sent") {
+                        Some(sent) => imapc::append(sess, &sent.path, &bytes, false),
+                        None => Ok(()),
+                    }
+                });
+            }
             if let Some(r) = replied_to {
                 let _ = s.store.set_flag(account, &r.folder, &[r.uid], "answered", true);
                 let _ = s.with_session(account, Lane::Ui, |sess| imapc::store_flag(sess, &r.folder, &[r.uid], "answered", true));
@@ -85,7 +94,7 @@ fn rescue_to_drafts(s: &AppState, account: &str, outgoing: &Outgoing) -> Result<
     let files = collect_files(s, account, &outgoing.attachments)?;
     let bytes = smtp::build(&acc, outgoing, files, true)?.formatted();
     s.with_session(account, Lane::Ui, |sess| {
-        let drafts = imapc::list_folders(sess)?
+        let drafts = imapc::list_folders(sess, acc.is_bridge())?
             .into_iter()
             .find(|f| f.kind == "drafts")
             .ok_or_else(|| Error::msg("This account has no Drafts folder."))?;
@@ -178,7 +187,21 @@ fn normalise(mut a: Account) -> Result<Account> {
         a.name = a.addresses[0].clone();
     }
     if a.host.is_empty() {
+        if !a.is_bridge() {
+            return Err(Error::msg("Enter the incoming mail server, for example imap.example.com."));
+        }
         a.host = "127.0.0.1".into();
+    }
+    a.smtp_host = a.smtp_host.trim().to_string();
+    if a.smtp_host == a.host {
+        a.smtp_host.clear();
+    }
+    if a.smtp_security == a.security {
+        a.smtp_security.clear();
+    }
+    let hosts = format!("{} {}", a.host, a.smtp_host).to_lowercase();
+    if ["outlook.", "office365.", "hotmail.", "live.com"].iter().any(|m| hosts.contains(m)) {
+        return Err(Error::msg("Microsoft only lets mail apps in through its own sign-in window, and no longer accepts a password or app password for Outlook, Hotmail or Microsoft 365. Relay Inbox does not have that sign-in yet."));
     }
     // Drop signatures for addresses that were removed, and empty ones.
     let addresses = a.addresses.clone();
@@ -216,7 +239,7 @@ pub async fn account_save(app: AppHandle, state: St<'_>, input: AccountInput) ->
             account.id = uuid::Uuid::new_v4().to_string();
         }
         if is_new && input.password.is_empty() {
-            return Err(Error::msg("Paste the Bridge password for this account."));
+            return Err(Error::msg("Enter the password for this account."));
         }
         let password = if input.password.is_empty() { s.password(&account.id)? } else { input.password.trim().to_string() };
 
@@ -250,7 +273,11 @@ pub async fn account_delete(state: St<'_>, account: String) -> Result<()> {
 #[tauri::command]
 pub async fn folders(state: St<'_>, account: String) -> Result<Vec<Folder>> {
     let s = state.inner().clone();
-    blocking(move || s.with_session(&account, Lane::Background, imapc::list_folders)).await
+    blocking(move || {
+        let bridge = s.account(&account)?.is_bridge();
+        s.with_session(&account, Lane::Background, |sess| imapc::list_folders(sess, bridge))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -261,10 +288,18 @@ pub async fn folder_create(state: St<'_>, account: String, kind: String, name: S
         if name.is_empty() {
             return Err(Error::msg("Give it a name first."));
         }
-        let prefix = if kind == "label" { "Labels" } else { "Folders" };
-        let path = imapc::encode_name(&format!("{prefix}/{name}"));
-        s.with_session(&account, Lane::Ui, |sess| imapc::create_mailbox(sess, &path))?;
-        Ok(path)
+        if s.account(&account)?.is_bridge() {
+            let prefix = if kind == "label" { "Labels" } else { "Folders" };
+            let path = imapc::encode_name(&format!("{prefix}/{name}"));
+            s.with_session(&account, Lane::Ui, |sess| imapc::create_mailbox(sess, &path))?;
+            return Ok(path);
+        }
+        // Elsewhere folders sit at the top level, and "/" in the name means a subfolder.
+        s.with_session(&account, Lane::Ui, |sess| {
+            let path = imapc::encode_name(&name.replace('/', &imapc::delimiter(sess)));
+            imapc::create_mailbox(sess, &path)?;
+            Ok(path)
+        })
     })
     .await
 }
@@ -273,14 +308,22 @@ pub async fn folder_create(state: St<'_>, account: String, kind: String, name: S
 pub async fn folder_rename(state: St<'_>, account: String, path: String, name: String) -> Result<String> {
     let s = state.inner().clone();
     blocking(move || {
-        let decoded = imapc::decode_name(&path);
-        let parent = decoded.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
-        let name = name.trim().trim_matches('/');
+        let name = name.trim().trim_matches('/').to_string();
         if name.is_empty() {
             return Err(Error::msg("Give it a name first."));
         }
-        let to = imapc::encode_name(&if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") });
-        s.with_session(&account, Lane::Ui, |sess| imapc::rename_mailbox(sess, &path, &to))?;
+        let bridge = s.account(&account)?.is_bridge();
+        let to = s.with_session(&account, Lane::Ui, |sess| {
+            let sep = if bridge { "/".to_string() } else { imapc::delimiter(sess) };
+            let decoded = imapc::decode_name(&path);
+            let to = match decoded.rsplit_once(sep.as_str()) {
+                Some((parent, _)) => format!("{parent}{sep}{name}"),
+                None => name.clone(),
+            };
+            let to = imapc::encode_name(&to);
+            imapc::rename_mailbox(sess, &path, &to)?;
+            Ok(to)
+        })?;
         s.store.forget_folder(&account, &path)?;
         Ok(to)
     })
@@ -987,6 +1030,43 @@ mod tests {
 
     /// Needs a real server, like the round trip in imap_client.rs:
     ///   RELAYINBOX_TEST_USER=... RELAYINBOX_TEST_PASS=... cargo test live_offline_queue -- --ignored
+    /// Needs an SMTP server on 127.0.0.1:1025 beside the IMAP one. Sends a real message as an
+    /// ordinary (non-Bridge) account and checks the copy filed in Sent.
+    #[test]
+    #[ignore]
+    fn live_send_files_a_copy() {
+        let (Ok(user), Ok(_), Ok(_)) = (std::env::var("RELAYINBOX_TEST_USER"), std::env::var("RELAYINBOX_TEST_PASS"), std::env::var("RELAYINBOX_TEST_SMTP")) else {
+            return eprintln!("RELAYINBOX_TEST_SMTP not set, skipping");
+        };
+        let s = AppState::new(crate::mail::store::Store::in_memory());
+        let mut account = Account {
+            id: "o".into(), name: "O".into(), display_name: "Olive Tester".into(), username: user.clone(), host: "localhost".into(),
+            imap_port: 1143, smtp_port: 1025, security: "starttls".into(), addresses: vec![user.clone()], signature: String::new(), signatures: Default::default(),
+            provider: "other".into(), smtp_host: "127.0.0.1".into(), smtp_security: String::new(),
+        };
+        s.store.save_account(&account).unwrap();
+        let sent_count = |s: &AppState| {
+            s.with_session("o", Lane::Ui, |sess| Ok(imapc::list_folders(sess, false)?.into_iter().find(|f| f.kind == "sent").map(|f| f.total).unwrap_or(0))).unwrap()
+        };
+        let stamp = chrono::Utc::now().timestamp();
+        let outgoing = Outgoing {
+            from: user.clone(), to: vec!["someone@example.org".into()], cc: vec![], bcc: vec!["hidden@example.org".into()],
+            subject: format!("Send test {stamp}"), html: "<p>Hello <b>there</b></p>".into(), text: "Hello there".into(),
+            in_reply_to: None, references: vec![], attachments: vec![],
+        };
+
+        let before = sent_count(&s);
+        let queued = run_or_queue(&s, "o", Pending::Send { outgoing: Box::new(outgoing.clone()), replied_to: None, draft: None }).unwrap();
+        assert!(!queued, "the server is up, so it goes out now");
+        assert_eq!(sent_count(&s), before + 1, "a copy is filed in Sent on servers that do not do it themselves");
+
+        // The same account marked as Gmail leaves filing to the server.
+        account.provider = "gmail".into();
+        s.store.save_account(&account).unwrap();
+        run_or_queue(&s, "o", Pending::Send { outgoing: Box::new(outgoing), replied_to: None, draft: None }).unwrap();
+        assert_eq!(sent_count(&s), before + 1);
+    }
+
     #[test]
     #[ignore]
     fn live_offline_queue() {
@@ -997,7 +1077,7 @@ mod tests {
         let s = AppState::new(crate::mail::store::Store::in_memory());
         let mut account = Account {
             id: "q".into(), name: "Q".into(), display_name: "Q".into(), username: user.clone(), host: "127.0.0.1".into(),
-            imap_port: port, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(),
+            imap_port: port, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(),
         };
         s.store.save_account(&account).unwrap();
 

@@ -65,7 +65,10 @@ export function groupByFolder(rows: Row[]): { account: string; folder: string; r
 }
 
 export function folderByKind(folders: Folder[] | undefined, kind: FolderKind): Folder | undefined {
-  return folders?.find((f) => f.kind === kind);
+  const found = folders?.find((f) => f.kind === kind);
+  // Gmail has no Archive folder: archiving there means leaving the message in All Mail only.
+  if (!found && kind === "archive") return folders?.find((f) => f.kind === "all");
+  return found;
 }
 
 /** A stable colour for a label, since Bridge does not pass Proton's label colours along. */

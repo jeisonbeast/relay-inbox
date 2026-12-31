@@ -12,6 +12,12 @@ export interface Account {
   signature: string;
   /** Signatures for individual addresses (lowercase address -> text). */
   signatures: Record<string, string>;
+  /** "proton" (through Bridge), "gmail", "icloud", "yahoo", "fastmail" or "other". Empty means Proton. */
+  provider?: string;
+  /** Outgoing server when it differs from `host`. */
+  smtpHost?: string;
+  /** Security for the outgoing server. Empty means the same as incoming. */
+  smtpSecurity?: "" | "starttls" | "ssl";
 }
 
 export type AccountInput = Account & { password: string };
