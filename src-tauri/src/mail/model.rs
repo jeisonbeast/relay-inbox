@@ -33,6 +33,10 @@ pub struct Account {
     /// "starttls" or "ssl" for the outgoing server. Empty means the same as incoming.
     #[serde(default)]
     pub smtp_security: String,
+    /// How the account is shown: empty for its initial, "badge" for the provider badge, or a
+    /// small picture as a data URL.
+    #[serde(default)]
+    pub avatar: String,
 }
 
 /// How a server arranges people's own mailboxes.

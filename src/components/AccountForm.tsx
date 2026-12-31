@@ -1,15 +1,16 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronRight, CircleCheck, Eye, EyeOff } from "lucide-react";
 import { api, errorText } from "../api";
 import logo from "../assets/logo.svg";
 import { useMail } from "../store";
 import { PROVIDERS, provider as providerOf } from "../lib/providers";
+import { AccountMark, pictureFromFile } from "./AccountMark";
 import type { ProviderId } from "../lib/providers";
 import type { Account, AccountInput } from "../types";
 
 const BLANK: Account = {
   id: "", name: "", displayName: "", username: "", host: "127.0.0.1", imapPort: 1143, smtpPort: 1025,
-  security: "starttls", addresses: [], signature: "", signatures: {}, provider: "proton", smtpHost: "", smtpSecurity: "",
+  security: "starttls", addresses: [], signature: "", signatures: {}, provider: "proton", smtpHost: "", smtpSecurity: "", avatar: "",
 };
 
 interface Props {
@@ -37,6 +38,7 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
   const [error, setError] = useState("");
   /** Which signature is being edited: "" for the default, otherwise an address. */
   const [sigFor, setSigFor] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
 
   const set = <K extends keyof Account>(key: K, value: Account[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
@@ -144,6 +146,29 @@ export function AccountForm({ account, onSaved, onCancel, onProvider }: Props) {
           <span>Account label</span>
           <input className="field" value={form.name} onChange={(e) => set("name", e.target.value)} placeholder="Personal, Work..." />
         </label>
+      </div>
+
+      <div className="mark-pick">
+        <AccountMark account={{ name: form.name || email || "R", provider: form.provider, avatar: form.avatar }} size={40} />
+        <div>
+          <span>Shown as</span>
+          <div className="mark-options" role="radiogroup" aria-label="How this account is shown">
+            <button type="button" role="radio" aria-checked={!form.avatar} className={!form.avatar ? "is-on" : ""} onClick={() => set("avatar", "")}>Initial</button>
+            <button type="button" role="radio" aria-checked={form.avatar === "badge"} className={form.avatar === "badge" ? "is-on" : ""} onClick={() => set("avatar", "badge")}>{who.name} badge</button>
+            <button type="button" role="radio" aria-checked={!!form.avatar?.startsWith("data:")} className={form.avatar?.startsWith("data:") ? "is-on" : ""} onClick={() => picker.current?.click()}>Your own picture...</button>
+            <input
+              ref={picker}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void pictureFromFile(file).then((data) => set("avatar", data)).catch((err) => setError(errorText(err)));
+              }}
+            />
+          </div>
+        </div>
       </div>
 
       <label>

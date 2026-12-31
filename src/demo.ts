@@ -222,7 +222,12 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
   switch (cmd) {
     case "accounts_list": return accounts;
     case "account_test": return tree.length;
-    case "account_save": return account;
+    case "account_save": {
+      const target = accounts.find((x) => x.id === a.input.id) ?? account;
+      const { password: _password, ...rest } = a.input;
+      Object.assign(target, rest, { id: target.id });
+      return target;
+    }
     case "folders":
       return tree.filter(([, , kind]) => a.account === "demo" || !["folder", "label"].includes(kind)).map(([path, name, kind]) => {
         const list = inFolder(path, a.account);

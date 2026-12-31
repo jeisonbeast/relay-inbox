@@ -1,7 +1,7 @@
 {
   "name": "relay-inbox",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "A desktop mail client for Proton Mail Bridge",
   "author": "Jeison Santana",
   "license": "MIT",

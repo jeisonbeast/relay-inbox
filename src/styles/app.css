@@ -839,6 +839,7 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; line-height:
 :root[data-theme="dark"] .toast.is-error svg:first-child { color: #b3261e; }
 .toast-action { margin-left: 6px; font-weight: 700; color: #ff9a76; }
 :root[data-theme="dark"] .toast-action { color: #c8451c; }
+:root[data-theme="dark"][data-accent="blue"] .toast-action { color: #2c6bed; }
 .toast-x { display: grid; place-items: center; opacity: 0.7; }
 
 /* ---------- settings ---------- */
@@ -904,7 +905,7 @@ textarea.field { height: auto; padding: 8px 11px; resize: vertical; line-height:
 .provider-pick { display: flex; flex-wrap: wrap; gap: 6px; }
 .provider-pick button { height: 30px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12.5px; font-weight: 550; transition: background 0.12s, color 0.12s, border-color 0.12s; }
 .provider-pick button:hover { color: var(--text); border-color: var(--line-strong, var(--line)); }
-.provider-pick button.is-on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.provider-pick button.is-on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .vpn-help { margin-top: 10px; padding: 12px 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); font-size: 12.5px; line-height: 1.55; color: var(--muted); }
 .vpn-help ol { margin: 8px 0 0 18px; display: grid; gap: 6px; list-style: decimal; }
 .vpn-help pre { margin: 8px 0; padding: 10px 12px; border-radius: 7px; background: var(--bg); border: 1px solid var(--line); font: 11.5px/1.5 var(--font-mono, ui-monospace, Menlo, Consolas, monospace); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
@@ -1183,3 +1184,32 @@ body.is-dragging-mail .mail-frame { pointer-events: none; }
 .crash pre { max-width: min(640px, 90vw); max-height: 9em; overflow: auto; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; text-align: left; white-space: pre-wrap; user-select: text; }
 .crash-actions { display: flex; gap: 8px; margin-top: 4px; }
 .crash small { color: var(--faint); font-size: 12px; margin-top: 6px; }
+
+/* ---------- blue accent ---------- */
+:root[data-accent="blue"] {
+  --accent: #2c6bed;
+  --accent-strong: #1f57cf;
+  --accent-soft: #e2ebfd;
+  --on-accent: #fff;
+  --selected: #e5edfc;
+}
+:root[data-theme="dark"][data-accent="blue"] {
+  --accent: #5b90f8;
+  --accent-strong: #7ba6fa;
+  --accent-soft: #17233f;
+  --on-accent: #06122c;
+  --selected: #1a2336;
+}
+.swatches { display: flex; gap: 6px; }
+.swatches button { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 11px 0 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12.5px; font-weight: 550; }
+.swatches button i { width: 14px; height: 14px; border-radius: 50%; }
+.swatches button.is-on { border-color: var(--accent); color: var(--text); box-shadow: 0 0 0 1px var(--accent); }
+
+/* ---------- account picture ---------- */
+.account-mark.is-picture { object-fit: cover; background: var(--raised); padding: 0; }
+.account-mark.is-badge { color: #fff; }
+.mark-pick { display: flex; align-items: center; gap: 12px; }
+.mark-pick > div > span { display: block; font-size: 12.5px; font-weight: 550; color: var(--muted); margin-bottom: 6px; }
+.mark-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.mark-options button { height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12.5px; font-weight: 550; }
+.mark-options button.is-on { border-color: var(--accent); color: var(--text); box-shadow: 0 0 0 1px var(--accent); }

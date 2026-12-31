@@ -6,6 +6,7 @@ import { useMail } from "../store";
 import type { Account, PrivacyTotals, Settings as SettingsType } from "../types";
 import { fileSize } from "../lib/format";
 import { AccountForm } from "./AccountForm";
+import { AccountMark } from "./AccountMark";
 import { Automation } from "./Automation";
 import { Modal, Toggle } from "./ui";
 import { useUpdater } from "./Updater";
@@ -81,6 +82,15 @@ function General() {
       <h3>Appearance</h3>
       <Item title="Theme">
         <Segmented<SettingsType["theme"]> value={settings.theme} onChange={(theme) => update({ theme })} options={[{ id: "system", label: "System" }, { id: "light", label: "Light" }, { id: "dark", label: "Dark" }]} />
+      </Item>
+      <Item title="Accent colour">
+        <div className="swatches" role="radiogroup" aria-label="Accent colour">
+          {([["ember", "Orange", "#c8451c"], ["blue", "Blue", "#2c6bed"]] as const).map(([id, label, color]) => (
+            <button key={id} type="button" role="radio" aria-checked={settings.accent === id} className={settings.accent === id ? "is-on" : ""} onClick={() => update({ accent: id })}>
+              <i style={{ background: color }} />{label}
+            </button>
+          ))}
+        </div>
       </Item>
       <Item title="List density">
         <Segmented<SettingsType["density"]> value={settings.density} onChange={(density) => update({ density })} options={[{ id: "comfortable", label: "Comfortable" }, { id: "compact", label: "Compact" }]} />
@@ -426,7 +436,7 @@ function Accounts() {
       <ul className="account-list">
         {accounts.map((a) => (
           <li key={a.id}>
-            <span className="account-mark">{a.name[0]?.toUpperCase()}</span>
+            <AccountMark account={a} />
             <div>
               <strong>{a.name}</strong>
               <small>{a.addresses.join(", ")}</small>

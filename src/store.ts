@@ -118,7 +118,8 @@ interface State {
   dismissToast: (id: number) => void;
 }
 
-function applyTheme(theme: Settings["theme"], density: Settings["density"]) {
+function applyTheme(theme: Settings["theme"], density: Settings["density"], accent: Settings["accent"] = "ember") {
+  document.documentElement.dataset.accent = accent === "blue" ? "blue" : "ember";
   const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   document.documentElement.dataset.density = density;
@@ -284,10 +285,10 @@ export const useMail = create<State>((set, get) => {
         // First run or unreadable settings: defaults are fine.
       }
       const { settings } = get();
-      applyTheme(settings.theme, settings.density);
+      applyTheme(settings.theme, settings.density, settings.accent);
       window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
         const s = get().settings;
-        applyTheme(s.theme, s.density);
+        applyTheme(s.theme, s.density, s.accent);
       });
       await get().reloadAccounts();
       void get().refreshPending();
@@ -302,7 +303,7 @@ export const useMail = create<State>((set, get) => {
         // Defaults are fine.
       }
       const { settings } = get();
-      applyTheme(settings.theme, settings.density);
+      applyTheme(settings.theme, settings.density, settings.accent);
       const accounts = await api.accounts();
       set({ accounts, accountId: accounts.some((a) => a.id === account) ? account : (accounts[0]?.id ?? null) });
       await get().refreshFolders(get().accountId ?? undefined);
@@ -674,7 +675,7 @@ export const useMail = create<State>((set, get) => {
     updateSettings(patch) {
       const settings = { ...get().settings, ...patch };
       set({ settings });
-      applyTheme(settings.theme, settings.density);
+      applyTheme(settings.theme, settings.density, settings.accent);
       void api.setSettings(JSON.stringify(settings)).catch(() => {});
     },
 

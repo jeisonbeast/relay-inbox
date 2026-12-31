@@ -1,7 +1,7 @@
 import { useState } from "react";
 import {
   Archive, BookUser, ChevronsUpDown, CircleAlert, FileText, Folder as FolderIcon, Inbox, Layers, Mails, MoreHorizontal, PenLine,
-  Plus, Send, Settings as Cog, Star, Tag, Trash2, Check, UserPlus,
+  Plus, Send, Settings as Cog, Star, Tag, Trash2, UserPlus,
 } from "lucide-react";
 import { api, errorText } from "../api";
 import { currentAccount, useMail } from "../store";
@@ -12,6 +12,7 @@ import { ALL_INBOXES } from "../lib/threads";
 import { dragged } from "./MessageList";
 import { Menu, Modal } from "./ui";
 import { UpdateCard } from "./Updater";
+import { AccountMark } from "./AccountMark";
 import { openSettingsAt } from "./Settings";
 import { Clock } from "lucide-react";
 
@@ -118,7 +119,7 @@ export function Sidebar() {
       <Menu
         trigger={(open, toggle) => (
           <button type="button" className={`account-switch${open ? " is-open" : ""}`} onClick={toggle}>
-            <span className="account-mark">{(account?.name ?? "B")[0].toUpperCase()}</span>
+            <AccountMark account={account} />
             <span className="account-text">
               <strong>{account?.name ?? "Relay Inbox"}</strong>
               <small>{account?.addresses[0] ?? ""}</small>
@@ -129,7 +130,7 @@ export function Sidebar() {
         items={[
           ...accounts.map((a) => ({
             label: a.name,
-            icon: a.id === account?.id ? <Check size={14} /> : <span />,
+            icon: <AccountMark account={a} size={18} />,
             onSelect: () => void selectAccount(a.id),
           })),
           { label: "Add account", icon: <UserPlus size={14} />, divider: true, onSelect: () => setPanel("add-account") },

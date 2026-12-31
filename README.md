@@ -22,6 +22,8 @@ Windows is the main target right now. macOS and Linux builds come out of the sam
 
 ![The dark theme, with an HTML newsletter recoloured to match](docs/screenshots/dark.png)
 
+![The blue accent colour](docs/screenshots/blue.png)
+
 Screenshots show sample mail.
 
 ## What it does
@@ -66,7 +68,7 @@ Screenshots show sample mail.
 - New mail is pushed the moment Bridge has it (IMAP IDLE), with notifications
 - Keeps working while Bridge is closed: changes and outgoing mail are queued and go through when it is back
 - Optional tray icon, start with the computer, unread badge
-- Light and dark themes (HTML mail is recoloured for dark), compact list option, keyboard shortcuts (press `?`)
+- Light and dark themes (HTML mail is recoloured for dark), orange or blue accent, a picture or badge per account, compact list option, keyboard shortcuts (press `?`)
 
 ## Install
 

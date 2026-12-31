@@ -18,6 +18,8 @@ export interface Account {
   smtpHost?: string;
   /** Security for the outgoing server. Empty means the same as incoming. */
   smtpSecurity?: "" | "starttls" | "ssl";
+  /** Empty for the initial, "badge" for the provider badge, or a small picture as a data URL. */
+  avatar?: string;
 }
 
 export type AccountInput = Account & { password: string };
@@ -245,6 +247,8 @@ export interface ScheduledMessage {
 export interface Settings {
   theme: "system" | "light" | "dark";
   density: "comfortable" | "compact";
+  /** The highlight colour used for buttons, links and selection. */
+  accent: "ember" | "blue";
   blockImages: boolean;
   cleanLinks: boolean;
   confirmLinks: boolean;
@@ -280,6 +284,7 @@ export interface Settings {
 export const defaultSettings: Settings = {
   theme: "system",
   density: "comfortable",
+  accent: "ember",
   blockImages: true,
   cleanLinks: true,
   confirmLinks: true,

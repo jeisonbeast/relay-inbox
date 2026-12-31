@@ -559,7 +559,7 @@ mod live {
             Account {
                 id: "test".into(), name: "Test".into(), display_name: "Tester".into(), username: user.clone(),
                 host: "127.0.0.1".into(), imap_port: port, smtp_port: 1025, security: "starttls".into(),
-                addresses: vec![user], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(),
+                addresses: vec![user], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
             },
             pass,
         ))

@@ -202,6 +202,10 @@ fn normalise(mut a: Account) -> Result<Account> {
         }
         a.host = "127.0.0.1".into();
     }
+    // A picture is kept small by the app; anything else in this field is dropped.
+    if !(a.avatar.is_empty() || a.avatar == "badge" || (a.avatar.starts_with("data:image/") && a.avatar.len() <= 400_000)) {
+        a.avatar.clear();
+    }
     a.smtp_host = a.smtp_host.trim().to_string();
     if a.smtp_host == a.host {
         a.smtp_host.clear();
@@ -1206,7 +1210,7 @@ mod tests {
         let mut account = Account {
             id: "o".into(), name: "O".into(), display_name: "Olive Tester".into(), username: user.clone(), host: "localhost".into(),
             imap_port: 1143, smtp_port: 1025, security: "starttls".into(), addresses: vec![user.clone()], signature: String::new(), signatures: Default::default(),
-            provider: "other".into(), smtp_host: "127.0.0.1".into(), smtp_security: String::new(),
+            provider: "other".into(), smtp_host: "127.0.0.1".into(), smtp_security: String::new(), avatar: String::new(),
         };
         s.store.save_account(&account).unwrap();
         let sent_count = |s: &AppState| {
@@ -1258,7 +1262,7 @@ mod tests {
         let account = Account {
             id: "l".into(), name: "L".into(), display_name: "Lee Tester".into(), username: user.clone(), host: "127.0.0.1".into(),
             imap_port: 1143, smtp_port: 1025, security: "starttls".into(), addresses: vec![user.clone()], signature: String::new(), signatures: Default::default(),
-            provider: "gmail".into(), smtp_host: String::new(), smtp_security: String::new(),
+            provider: "gmail".into(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
         };
         s.store.save_account(&account).unwrap();
         let stamp = chrono::Utc::now().timestamp();
@@ -1339,6 +1343,24 @@ mod tests {
     }
 
     #[test]
+    fn account_pictures_are_kept_and_junk_is_dropped() {
+        let base = || Account {
+            id: String::new(), name: String::new(), display_name: String::new(), username: "me@example.com".into(), host: "imap.example.com".into(),
+            imap_port: 993, smtp_port: 465, security: "ssl".into(), addresses: vec![], signature: String::new(), signatures: Default::default(),
+            provider: "other".into(), smtp_host: "imap.example.com".into(), smtp_security: "ssl".into(), avatar: String::new(),
+        };
+        let with = |avatar: &str| normalise(Account { avatar: avatar.into(), ..base() }).unwrap();
+        assert_eq!(with("badge").avatar, "badge");
+        assert_eq!(with("data:image/png;base64,AAAA").avatar, "data:image/png;base64,AAAA");
+        assert_eq!(with("https://example.com/logo.png").avatar, "", "only a picture stored with the account is accepted");
+        assert_eq!(with(&format!("data:image/png;base64,{}", "A".repeat(500_000))).avatar, "", "oversized pictures are refused");
+        // Same server for both directions is stored as "same as incoming".
+        let a = with("");
+        assert!(a.smtp_host.is_empty() && a.smtp_security.is_empty());
+        assert_eq!(a.addresses, vec!["me@example.com"]);
+    }
+
+    #[test]
     fn files_that_run_code_are_recognised() {
         for name in ["invoice.exe", "Invoice.PDF.exe", "run.BAT", "photo.jpg.scr", "macro.docm", "setup.msi", "script.ps1", "disk.iso", "shortcut.lnk", "tool.sh", "App.dmg", "trailing.exe."] {
             assert!(is_runnable(name), "{name}");
@@ -1358,7 +1380,7 @@ mod tests {
         let s = AppState::new(crate::mail::store::Store::in_memory());
         let mut account = Account {
             id: "q".into(), name: "Q".into(), display_name: "Q".into(), username: user.clone(), host: "127.0.0.1".into(),
-            imap_port: port, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(),
+            imap_port: port, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
         };
         s.store.save_account(&account).unwrap();
 

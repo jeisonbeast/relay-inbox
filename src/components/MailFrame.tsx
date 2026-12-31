@@ -25,13 +25,17 @@ export function MailFrame({ html, themed, allowRemote, invert = false, onLink }:
   onLinkRef.current = onLink;
 
   const theme = document.documentElement.dataset.theme;
+  const accent = document.documentElement.dataset.accent;
   const doc = useMemo(() => {
     const fg = themed ? readVar("--text") : "#1d1d20";
     // Inverted, this light grey lands on the app's dark panel colour instead of pure black.
     const bg = themed ? "transparent" : invert ? "#e6e5e3" : "#ffffff";
     const link = themed ? readVar("--accent") : "#0b57d0";
     const img = allowRemote ? "data: https:" : "data:";
-    return `<!doctype html><html><head><meta charset="utf-8">
+    // A see-through frame only stays see-through when it declares the same light or dark
+    // scheme as the app around it; otherwise the browser paints a white sheet behind it.
+    const scheme = themed && theme === "dark" ? "dark" : "light";
+    return `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="${scheme}">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src ${img}; style-src 'unsafe-inline'; font-src data:">
 <meta name="referrer" content="no-referrer">
 <style>
@@ -54,7 +58,7 @@ export function MailFrame({ html, themed, allowRemote, invert = false, onLink }:
 </style></head><body>${html}</body></html>`;
     // theme is read so the frame re-renders when the app switches between light and dark
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [html, themed, allowRemote, invert, theme]);
+  }, [html, themed, allowRemote, invert, theme, accent]);
 
   useEffect(() => {
     const frame = ref.current;

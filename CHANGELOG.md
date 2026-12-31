@@ -3,6 +3,15 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.4.0 — 2026-12-31
+
+### New
+- **Accent colour**: choose between the orange and a new blue in Settings > General. It applies to buttons, links, selection and unread markers, in light and dark.
+- **Account pictures**: each account can show its initial, a coloured provider badge, or a picture of your own (a logo or a photo). Set it when adding or editing the account.
+
+### Fixed
+- In the dark theme, plain-text messages were drawn on a white panel that made them unreadable.
+
 ## 0.3.1 — 2026-12-31
 
 A hardening release from a full review of the app before wider use.

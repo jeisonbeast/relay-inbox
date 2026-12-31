@@ -231,7 +231,7 @@ mod tests {
         Account {
             id: "a".into(), name: "Personal".into(), display_name: "Sam Doe".into(), username: "sam@example.com".into(),
             host: "127.0.0.1".into(), imap_port: 1143, smtp_port: 1025, security: "starttls".into(),
-            addresses: vec!["sam@example.com".into()], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(),
+            addresses: vec!["sam@example.com".into()], signature: String::new(), signatures: Default::default(), provider: String::new(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
         }
     }
 
