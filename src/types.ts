@@ -121,6 +121,8 @@ export interface MessageDetail {
   imagesFailed: number;
   /** Pictures still on their way through the proxy; ask again to get them. */
   imagesPending?: number;
+  /** Private picture addresses in `html`, each with the real address behind it. */
+  pictureSources?: [string, string][];
   invite: Invite | null;
 }
 
@@ -283,6 +285,8 @@ export interface Settings {
   imageProxy: string;
   /** With a proxy set, show pictures without asking each time. */
   proxyAutoLoad: boolean;
+  /** Fetch the pictures of the newest messages through the VPN or proxy before they are opened. */
+  preloadPictures: boolean;
   /** Bring the built-in WireGuard tunnel up when the app starts. */
   vpnAutoConnect: boolean;
   /** Show the icon of a sender's website as their picture. */
@@ -316,6 +320,7 @@ export const defaultSettings: Settings = {
   blockedSenders: [],
   imageProxy: "",
   proxyAutoLoad: false,
+  preloadPictures: false,
   vpnAutoConnect: false,
   senderIcons: false,
   linksThroughProxy: false,
@@ -360,4 +365,11 @@ export function mergeSettings(saved: unknown): Settings {
   out.rules = out.rules.filter((r) => r && typeof r === "object" && Array.isArray(r.conditions));
   out.snoozed = out.snoozed.filter((x) => x && typeof x === "object" && typeof x.messageId === "string" && typeof x.until === "number");
   return out;
+}
+
+export interface SpeedReport {
+  firstMs: number;
+  roundTripMs: number;
+  mbps: number;
+  ip: string;
 }

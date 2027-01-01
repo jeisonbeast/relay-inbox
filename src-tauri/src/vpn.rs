@@ -495,6 +495,74 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    /// Against a real VPN server: connect, then time real web addresses one by one and together.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn real_vpn_timings() {
+        let Ok(conf) = std::env::var("RELAYINBOX_REAL_CONF") else {
+            return eprintln!("RELAYINBOX_REAL_CONF not set, skipping");
+        };
+        let urls: Vec<String> = std::env::var("RELAYINBOX_REAL_URLS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let began = Instant::now();
+        let tunnel = match start(parse(&std::fs::read_to_string(conf).unwrap()).unwrap()).await {
+            Ok(t) => t,
+            Err(e) => return eprintln!("real: could not connect: {e}"),
+        };
+        eprintln!("real: connected in {:?}", began.elapsed());
+        let proxy = format!("socks5h://127.0.0.1:{}", tunnel.port);
+        let client = crate::mail::remote_images::client(&proxy).unwrap();
+        let get = move |url: String| {
+            let client = client.clone();
+            tokio::task::spawn_blocking(move || {
+                let began = Instant::now();
+                let out = match client.get(&url).send().and_then(|r| {
+                    let v = format!("{:?}", r.version());
+                    r.bytes().map(|b| (b, v))
+                }) {
+                    Ok((b, v)) => format!("{} bytes {v}", b.len()),
+                    Err(e) => format!("FAILED {e}"),
+                };
+                (url, out, began.elapsed())
+            })
+        };
+        for round in ["cold", "warm"] {
+            for url in &urls {
+                let (url, out, took) = get(url.clone()).await.unwrap();
+                eprintln!("real: {round} {took:>10.1?}  {out}  {url}");
+            }
+        }
+        let began = Instant::now();
+        let all = futures_join(
+            urls.iter()
+                .map(|u| {
+                    get(format!(
+                        "{u}{}x={}",
+                        if u.contains('?') { "&" } else { "?" },
+                        began.elapsed().as_nanos()
+                    ))
+                })
+                .collect(),
+        )
+        .await;
+        for (url, out, took) in &all {
+            eprintln!(
+                "real: together {took:>10.1?}  {out}  {}",
+                &url[..url.len().min(70)]
+            );
+        }
+        eprintln!(
+            "real: {} together, all done in {:?}",
+            all.len(),
+            began.elapsed()
+        );
+        tunnel.stop();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
     async fn futures_join<T: Send + 'static>(tasks: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
         let mut out = Vec::new();
         for t in tasks {

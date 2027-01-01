@@ -3,6 +3,7 @@ import { ShieldCheck, ShieldOff } from "lucide-react";
 import { api, errorText } from "../api";
 import { activeProxy, useMail } from "../store";
 import { Toggle } from "./ui";
+import type { SpeedReport } from "../types";
 
 /** The WireGuard tunnel that runs inside the app: paste a config, connect, done. */
 export function BuiltInVpn() {
@@ -62,6 +63,22 @@ export function BuiltInVpn() {
     }
   };
 
+  const [speed, setSpeed] = useState<SpeedReport | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [speedError, setSpeedError] = useState("");
+  const measure = async () => {
+    setTesting(true);
+    setSpeedError("");
+    try {
+      setSpeed(await api.proxySpeed(`socks5://127.0.0.1:${vpn.port}`));
+    } catch (e) {
+      setSpeed(null);
+      setSpeedError(errorText(e));
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const showForm = editing || !vpn.hasConfig;
   return (
     <div className="vpn-box">
@@ -83,6 +100,18 @@ export function BuiltInVpn() {
           </button>
         )}
       </div>
+
+      {vpn.connected && (
+        <div className="vpn-speed">
+          <button type="button" className="btn ghost" disabled={testing} onClick={() => void measure()}>{testing ? "Measuring..." : "Test speed"}</button>
+          {speed && (
+            <span>
+              First connection to a site {(speed.firstMs / 1000).toFixed(2)} s · round trip {speed.roundTripMs} ms · download {speed.mbps.toFixed(1)} Mbit/s
+            </span>
+          )}
+          {speedError && <span className="form-error">{speedError}</span>}
+        </div>
+      )}
 
       {showForm && (
         <div className="vpn-form">

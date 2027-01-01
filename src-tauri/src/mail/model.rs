@@ -200,6 +200,10 @@ pub struct MessageDetail {
     /// Pictures still being fetched through the proxy when this was put together.
     #[serde(default)]
     pub images_pending: u32,
+    /// When pictures are handed to the window one by one: each private address in `html`
+    /// and the real address behind it (needed again when the message is quoted or forwarded).
+    #[serde(default)]
+    pub picture_sources: Vec<(String, String)>,
     /// Present when the message carries a calendar invitation.
     pub invite: Option<Invite>,
 }

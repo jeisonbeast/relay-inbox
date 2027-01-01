@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src data: blob:; font-src 'self' data:; frame-src 'self' about: blob: data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: relaypic: http://relaypic.localhost https://relaypic.localhost http://127.0.0.1:*; media-src data: blob:; font-src 'self' data:; frame-src 'self' about: blob: data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'",
       "dangerousDisableAssetCspModification": [
         "style-src"
       ]

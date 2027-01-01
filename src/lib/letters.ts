@@ -1,4 +1,5 @@
 import { api } from "../api";
+import { pictureBase } from "./pictures";
 import type { MessageDetail, Settings } from "../types";
 
 /**
@@ -92,16 +93,29 @@ function pump() {
  * or proxy only the words are prepared, and pictures wait until the message is really opened.
  */
 export function warm(rows: RowLike[], settings: Settings, proxy: string) {
+  // While the VPN is expected but not up yet, nothing can be fetched; prepare then, not now.
+  if (proxy.endsWith("127.0.0.1:9")) return;
+  const base = pictureBase();
   for (const row of rows) {
     if (row.size > WARM_MAX_BYTES) continue;
-    const pictures = picturesFor(row, settings, proxy) && !proxy;
-    const key = letterKey(row, pictures, settings.cleanLinks, false);
+    const wants = picturesFor(row, settings, proxy);
+    // Through a VPN or proxy, on a system where pictures can be handed over one by one, the
+    // version with pictures is prepared: its HTML only points at them, so preparing it
+    // fetches nothing unless "get pictures ready ahead" is on.
+    const ticketed = wants && !!proxy && !!base;
+    const pictures = ticketed || (wants && !proxy);
+    const key = letterKey(row, pictures, settings.cleanLinks, ticketed);
     if (kept.has(key) || flying.has(key)) continue;
     flying.add(key);
     // Newest request first: what the pointer is on now matters more than what it passed.
     queue.unshift(async () => {
       try {
-        remember(key, await api.message(row.account, row.folder, row.uid, pictures, settings.cleanLinks, null, false, true));
+        remember(
+          key,
+          ticketed
+            ? await api.message(row.account, row.folder, row.uid, true, settings.cleanLinks, proxy, false, true, 0, base, settings.preloadPictures)
+            : await api.message(row.account, row.folder, row.uid, pictures, settings.cleanLinks, null, false, true),
+        );
       } catch {
         // Offline or gone; opening it will say so.
       } finally {

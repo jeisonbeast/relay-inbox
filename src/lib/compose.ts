@@ -1,4 +1,5 @@
 import type { Account, Draft, MessageDetail, Outgoing } from "../types";
+import { withRealPictures } from "./pictures";
 import { displayName, escapeHtml, formatAddress, fullDate } from "./format";
 
 type NewDraft = Partial<Draft>;
@@ -55,7 +56,7 @@ export function reply(account: Account, detail: MessageDetail, all: boolean): Ne
   const quoted =
     // A message without a date of its own gets no "On ," with nothing after it.
     `<br><br><div class="quote-intro">${detail.date ? `On ${escapeHtml(fullDate(detail.date))}, ` : ""}${escapeHtml(displayName(detail.from))} wrote:</div>` +
-    `<blockquote style="margin:8px 0 0;padding-left:12px;border-left:2px solid #c9c6bf;color:#555">${detail.html}</blockquote>`;
+    `<blockquote style="margin:8px 0 0;padding-left:12px;border-left:2px solid #c9c6bf;color:#555">${withRealPictures(detail)}</blockquote>`;
   const from = pickFrom(account, detail);
   return {
     accountId: account.id,
@@ -84,7 +85,7 @@ export function forward(account: Account, detail: MessageDetail): NewDraft {
     accountId: account.id,
     from,
     subject: prefixed(detail.subject, "Fwd"),
-    html: signatureBlock(account, from) + header + detail.html,
+    html: signatureBlock(account, from) + header + withRealPictures(detail),
     attachments: detail.attachments.map((a) => ({
       source: { folder: detail.folder, uid: detail.uid, index: a.index },
       name: a.name,
@@ -104,7 +105,7 @@ export function editDraft(account: Account, detail: MessageDetail): NewDraft {
     cc: detail.cc.map(formatAddress),
     bcc: detail.bcc.map(formatAddress),
     subject: detail.subject,
-    html: detail.html,
+    html: withRealPictures(detail),
     attachments: detail.attachments.map((a) => ({
       source: { folder: detail.folder, uid: detail.uid, index: a.index },
       name: a.name,

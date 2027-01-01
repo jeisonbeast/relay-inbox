@@ -358,6 +358,8 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
     case "cache_stats": return { messages: store.length, bytes: 4_812_000 };
     case "file_info": return [];
     case "prefetch_bodies": return 0;
+    case "picture_bases": return [];
+    case "proxy_speed": return { firstMs: 412, roundTripMs: 38, mbps: 86.4, ip: "203.0.113.24" };
     case "message_opened": return null;
     default: return null;
   }

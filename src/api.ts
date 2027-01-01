@@ -4,8 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Account, AccountInput, BookContact, Contact, FileInfo, Folder, LinkReport, MessageDetail, MessageRef,
-  MessageSummary, Outgoing, PrivacyTotals, ScheduledMessage, SyncResult, VpnStatus,
-} from "./types";
+  MessageSummary, Outgoing, PrivacyTotals, ScheduledMessage, SyncResult, VpnStatus, SpeedReport } from "./types";
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 
@@ -37,8 +36,12 @@ export const api = {
   searchServer: (account: string, folder: string, query: string) => call<MessageSummary[]>("search_server", { account, folder, query }),
   contacts: (account: string, query: string) => call<Contact[]>("contacts", { account, query }),
 
-  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null, retry = false, peek = false) =>
-    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy, waitMs: 2500, retry, peek }),
+  message: (account: string, folder: string, uid: number, loadImages: boolean, cleanLinks: boolean, proxy: string | null = null, retry = false, peek = false, waitMs = 2500, pictureBase: string | null = null, fetchNow: boolean | null = null) =>
+    call<MessageDetail>("message", { account, folder, uid, loadImages, cleanLinks, proxy, waitMs, retry, peek, pictureBase, fetchNow }),
+  /** The addresses the window can try for asking the app for pictures, best first. */
+  pictureBases: () => call<string[]>("picture_bases"),
+  /** Time the VPN or proxy: a first request, a round trip, and a short download. */
+  proxySpeed: (proxy: string) => call<SpeedReport>("proxy_speed", { proxy }),
   /** A message prepared ahead of time is now being read. */
   messageOpened: (account: string, folder: string, uid: number, cleanLinks: boolean) => call<void>("message_opened", { account, folder, uid, cleanLinks }),
   /** Download the newest bodies in a folder so opening them needs no network. Resolves with how many arrived. */

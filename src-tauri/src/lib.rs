@@ -16,6 +16,29 @@ use tauri_plugin_window_state::StateFlags;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Pictures fetched through the VPN or a proxy are handed to the window under their own
+        // address; only addresses this app issued for an opened message are answered.
+        .register_asynchronous_uri_scheme_protocol("relaypic", |_ctx, request, responder| {
+            let id = request.uri().path().trim_start_matches('/').to_string();
+            std::thread::spawn(move || {
+                let builder =
+                    tauri::http::Response::builder().header("X-Content-Type-Options", "nosniff");
+                let response = match mail::remote_images::picture(&id) {
+                    Some((bytes, mime)) => builder
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Cache-Control", "private, max-age=86400")
+                        .body(bytes),
+                    None => builder
+                        .status(404)
+                        .header("Cache-Control", "no-store")
+                        .body(Vec::new()),
+                };
+                if let Ok(response) = response {
+                    responder.respond(response);
+                }
+            });
+        })
         // Opening the app a second time just brings the existing window forward.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| shell::show_main(app)))
         .plugin(
@@ -42,6 +65,19 @@ pub fn run() {
                 .and_then(|v| v.get("closeToTray").and_then(|b| b.as_bool()))
                 .unwrap_or(false);
             let state = Arc::new(AppState::new(store));
+            {
+                // Pictures fetched through the VPN or a proxy are kept in the database too.
+                let (get, put, prune) = (state.clone(), state.clone(), state.clone());
+                mail::remote_images::keep_on_disk(mail::remote_images::Disk {
+                    get: Box::new(move |url| get.store.picture(url).ok().flatten()),
+                    put: Box::new(move |url, data| {
+                        let _ = put.store.set_picture(url, data);
+                    }),
+                    prune: Box::new(move |max| {
+                        let _ = prune.store.prune_pictures(max);
+                    }),
+                });
+            }
             state.close_to_tray.store(background, Ordering::Relaxed);
             app.manage(state.clone());
 
@@ -94,6 +130,7 @@ pub fn run() {
             commands::contacts,
             commands::message,
             commands::prefetch_bodies,
+            commands::picture_bases,
             commands::message_opened,
             commands::message_headers,
             commands::message_save_eml,
@@ -127,6 +164,7 @@ pub fn run() {
             commands::unsubscribe_mailto,
             commands::privacy_stats,
             commands::proxy_test,
+            commands::proxy_speed,
             commands::docker_status,
             commands::vpn_terminal,
             commands::vpn_status,

@@ -3,6 +3,30 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.7.0 — 2027-01-01
+
+Everything in a folder is listed, and pictures through the VPN are kept and shown faster.
+
+### Fixed
+- **Folders show all of their mail.** Only the newest 100 messages were listed, with a button at the very bottom for more. A folder now fills in by itself after it opens, a batch at a time, until everything is there (up to 5,000 messages; past that, older mail loads as you scroll). Long lists stay quick: only the rows that change are redrawn, and rows far off screen are not drawn at all.
+- **A message that could not be sent no longer stops mail from coming in.** With a queued or scheduled message waiting and the outgoing server unreachable, every refresh failed with "Could not reach the mail server" and the inbox stopped updating. The message now simply waits, and everything else carries on.
+- **"Run on the inbox now" covers the whole inbox**, not only its newest 200 messages.
+- **Pictures no longer fail for five minutes** after a message was opened while the VPN was still connecting.
+- The on/off switch next to each rule was squashed and sat on top of the rule's name.
+
+### Faster pictures through the VPN or a proxy
+- **Pictures are kept on your computer** once fetched (for 30 days, up to 400 MB). Opening the message again, today or after restarting the app, shows them without asking the sender's server at all.
+- **Pictures go straight to the window.** Each one used to be packed into the message, which was then sent to the window again for every batch that arrived. The window now asks the app for each picture directly, so a picture shows the moment it is here and the message itself is loaded once. Where a system does not allow this, the app notices at start and uses the previous way.
+- **New option: get pictures ready before you open a message** (Settings, Privacy; off by default). The newest messages' pictures are fetched through the VPN ahead of time, so they are already there when you open one. A sender can then see that a picture was fetched when the message arrived, but no longer whether or when you read it.
+- Messages that scroll into view are prepared, so they open at once too, not only the top of the list.
+- A picture that did not arrive leaves a gap instead of a broken-image box.
+
+### New
+- **Test speed** in the VPN settings: times a first connection to a site, a round trip, and a short download through your VPN, so "slow" can be told apart from "far away".
+
+### Good to know
+- With "Clear cache" the kept pictures are removed together with downloaded mail.
+
 ## 0.6.0 — 2027-01-01
 
 The VPN release: pictures and links through the built-in VPN were slow because of faults in the tunnel itself, not your connection. They are fixed, and the whole app was gone through again.

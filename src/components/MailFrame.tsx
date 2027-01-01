@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { pictureBase, pictureSource } from "../lib/pictures";
 
 interface Props {
   html: string;
@@ -8,6 +9,12 @@ interface Props {
   /** Recolour a light HTML message for the dark theme. */
   invert?: boolean;
   onLink: (href: string) => void;
+  /** Pictures in this message are asked for under this address (see lib/pictures). */
+  pictureBase?: string | null;
+  /** How many of those pictures are still on their way, and how many did not arrive. */
+  onPictures?: (left: number, failed: number) => void;
+  /** Changes when the missing pictures should be asked for again. */
+  attempt?: number;
 }
 
 function readVar(name: string) {
@@ -49,7 +56,7 @@ function patch(inner: Document, html: string): boolean {
  * Mail is rendered in a sandboxed frame with its own strict content
  * policy, so nothing a sender writes can run code or reach into the app.
  */
-export function MailFrame({ html: incoming, themed, allowRemote, invert = false, onLink }: Props) {
+export function MailFrame({ html: incoming, themed, allowRemote, invert = false, onLink, pictureBase: base = null, onPictures, attempt = 0 }: Props) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(240);
   // `html` is what the frame was loaded with. Later versions of the same message are patched
@@ -60,6 +67,23 @@ export function MailFrame({ html: incoming, themed, allowRemote, invert = false,
   const loaded = useRef(false);
   const onLinkRef = useRef(onLink);
   onLinkRef.current = onLink;
+  const picturesRef = useRef(onPictures);
+  picturesRef.current = onPictures;
+  const baseRef = useRef(base);
+  baseRef.current = base;
+  const reportRef = useRef<() => void>(() => {});
+
+  // Ask again for the pictures that did not arrive.
+  useEffect(() => {
+    const inner = ref.current?.contentDocument;
+    if (!attempt || !base || !inner) return;
+    for (const img of Array.from(inner.images)) {
+      if (img.src.startsWith(base) && img.complete && img.naturalWidth === 0) {
+        img.src = `${img.src.split("?")[0]}?try=${attempt}`;
+      }
+    }
+    reportRef.current();
+  }, [attempt, base]);
 
   const theme = document.documentElement.dataset.theme;
   const accent = document.documentElement.dataset.accent;
@@ -68,7 +92,10 @@ export function MailFrame({ html: incoming, themed, allowRemote, invert = false,
     // Inverted, this light grey lands on the app's dark panel colour instead of pure black.
     const bg = themed ? "transparent" : invert ? "#e6e5e3" : "#ffffff";
     const link = themed ? readVar("--accent") : "#0b57d0";
-    const img = allowRemote ? "data: https:" : "data:";
+    // Pictures handed over by the app are always allowed (it only answers for addresses it
+    // issued), so a message can go from words to pictures in place, without loading again.
+    const ours = pictureBase();
+    const img = (allowRemote ? "data: https:" : "data:") + (ours ? ` ${pictureSource(ours)}` : "");
     // A see-through frame only stays see-through when it declares the same light or dark
     // scheme as the app around it; otherwise the browser paints a white sheet behind it.
     const scheme = themed && theme === "dark" ? "dark" : "light";
@@ -100,7 +127,10 @@ export function MailFrame({ html: incoming, themed, allowRemote, invert = false,
   useEffect(() => {
     if (incoming === html) return;
     const inner = ref.current?.contentDocument;
-    if (loaded.current && inner?.body && patch(inner, incoming)) return;
+    if (loaded.current && inner?.body && patch(inner, incoming)) {
+      reportRef.current();
+      return;
+    }
     setHtml(incoming);
     // `html` is left out on purpose: this runs when a new version arrives, not when the
     // frame itself is reloaded.
@@ -128,11 +158,45 @@ export function MailFrame({ html: incoming, themed, allowRemote, invert = false,
         return;
       }
       // Measure the body, not the document: the document is never shorter than the frame itself.
-      const fit = () => setHeight(Math.max(60, Math.ceil(inner.body.offsetHeight)));
-      fit();
+      // Measured at most once a frame: a message whose pictures arrive together grows once,
+      // not once per picture.
+      let queued = 0;
+      const measure = () => {
+        queued = 0;
+        setHeight(Math.max(60, Math.ceil(inner.body.offsetHeight)));
+      };
+      const fit = () => {
+        if (!queued) queued = requestAnimationFrame(measure);
+      };
+      measure();
       observer = new ResizeObserver(fit);
       observer.observe(inner.body);
       inner.querySelectorAll("img").forEach((img) => img.addEventListener("load", fit, { once: true }));
+
+      // Pictures handed over one by one: tell the reader how many are still to come. Counted
+      // afresh each time, because the pictures may be swapped in after the page has loaded.
+      const report = () => {
+        const from = baseRef.current;
+        let left = 0;
+        let failed = 0;
+        if (from) {
+          for (const img of Array.from(inner.images)) {
+            if (!img.src.startsWith(from)) continue;
+            const missing = img.complete && img.naturalWidth === 0;
+            // A picture that did not arrive leaves a gap, not a broken-image box.
+            img.style.visibility = missing ? "hidden" : "";
+            if (!img.complete) left++;
+            else if (missing) failed++;
+          }
+        }
+        picturesRef.current?.(left, failed);
+      };
+      reportRef.current = report;
+      for (const img of Array.from(inner.images)) {
+        img.addEventListener("load", report);
+        img.addEventListener("error", report);
+      }
+      report();
 
       inner.addEventListener("click", (e) => {
         const a = (e.target as Element | null)?.closest?.("a[href]");

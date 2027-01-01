@@ -128,6 +128,10 @@ fn flush(s: &AppState, account: &str) -> Result<(u32, u32)> {
                 s.store.outbox_remove(id)?;
                 done += 1;
             }
+            // A message that cannot go out because the outgoing server is away stays queued,
+            // and the rest carries on: reading mail must not wait for sending it. (If the
+            // incoming server is away too, the next step finds that out by itself.)
+            Err(Error::BridgeOffline) if matches!(pending, Pending::Send { .. }) => continue,
             Err(Error::BridgeOffline) => return Err(Error::BridgeOffline),
             Err(_) => {
                 if let Pending::Send { outgoing, .. } = &pending {
@@ -485,6 +489,11 @@ pub async fn message(
     // Getting a message ready before it is opened: it does not count as read, and it never
     // takes the connection that opening a message uses.
     peek: Option<bool>,
+    // Hand pictures to the window one by one under this address instead of packing them into
+    // the message. See `remote_images::by_ticket`.
+    picture_base: Option<String>,
+    // With `picture_base`: start fetching the pictures now rather than when the window asks.
+    fetch_now: Option<bool>,
 ) -> Result<MessageDetail> {
     let s = state.inner().clone();
     blocking(move || {
@@ -497,15 +506,22 @@ pub async fn message(
             // From here on the window is told not to fetch anything itself, so a proxy that is
             // down means blank pictures, never a direct connection to the sender.
             detail.images_proxied = true;
-            match remote_images::client(proxy) {
-                Ok(client) => {
+            let allowed = remote_images::picture_bases();
+            let base = picture_base.as_deref().filter(|b| allowed.iter().any(|a| a == b));
+            match (base, remote_images::client(proxy)) {
+                (Some(base), _) => {
+                    let (html, sources) = remote_images::by_ticket(&detail.html, base, proxy, fetch_now.unwrap_or(!peek), retry.unwrap_or(false));
+                    detail.html = html;
+                    detail.picture_sources = sources;
+                }
+                (None, Ok(client)) => {
                     let wait = std::time::Duration::from_millis(wait_ms.unwrap_or(2500).min(10_000));
                     let inlined = remote_images::inline(&detail.html, &client, wait, retry.unwrap_or(false));
                     detail.html = inlined.html;
                     detail.images_failed = inlined.failed;
                     detail.images_pending = inlined.pending;
                 }
-                Err(_) => {
+                (None, Err(_)) => {
                     let blanked = remote_images::inline_with(&detail.html, |_| None);
                     detail.html = blanked.html;
                     detail.images_failed = blanked.failed;
@@ -538,6 +554,12 @@ pub async fn message_opened(state: St<'_>, account: String, folder: String, uid:
         Ok(())
     })
     .await
+}
+
+/// The addresses the window can try for asking this app for pictures, best first.
+#[tauri::command]
+pub fn picture_bases() -> Vec<String> {
+    remote_images::picture_bases()
 }
 
 /// Bodies larger than this are fetched when opened, not ahead of time.
@@ -1207,6 +1229,43 @@ pub async fn proxy_test(proxy: String) -> Result<String> {
     blocking(move || remote_images::exit_ip(&remote_images::client(&proxy)?)).await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedReport {
+    /// A first request to a site: name lookup, connection, secure handshake and the answer.
+    first_ms: u32,
+    /// The same request again over the connection that is now open: about one round trip.
+    round_trip_ms: u32,
+    /// Megabits per second over a 2 MB download.
+    mbps: f32,
+    ip: String,
+}
+
+/// Measure the VPN or proxy from inside the app, so "it feels slow" becomes numbers.
+#[tauri::command]
+pub async fn proxy_speed(proxy: String) -> Result<SpeedReport> {
+    blocking(move || {
+        let client = remote_images::client(&proxy)?;
+        let began = std::time::Instant::now();
+        let ip = remote_images::exit_ip(&client)?;
+        let first_ms = began.elapsed().as_millis() as u32;
+        let began = std::time::Instant::now();
+        remote_images::exit_ip(&client)?;
+        let round_trip_ms = began.elapsed().as_millis() as u32;
+        let began = std::time::Instant::now();
+        let bytes = client
+            .get("https://speed.cloudflare.com/__down?bytes=2000000")
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes())
+            .map_err(|e| Error::msg(format!("The download test did not finish: {e}")))?
+            .len();
+        let secs = began.elapsed().as_secs_f32().max(0.001);
+        Ok(SpeedReport { first_ms, round_trip_ms, mbps: (bytes as f32 * 8.0 / 1_000_000.0) / secs, ip })
+    })
+    .await
+}
+
 // ---------- built-in VPN ----------
 
 #[derive(Serialize)]
@@ -1262,6 +1321,7 @@ pub async fn vpn_connect(state: St<'_>, config: Option<String>) -> Result<VpnSta
         blocking(move || s.set_password(crate::vpn::KEYCHAIN_ID, &text)).await?;
     }
     let s2 = s.clone();
+    remote_images::forget_failures();
     blocking(move || Ok(vpn_state(&s2))).await
 }
 
@@ -1271,6 +1331,7 @@ pub async fn vpn_disconnect(state: St<'_>, forget: bool) -> Result<VpnStatus> {
     if let Some(old) = s.vpn.lock().take() {
         old.stop();
     }
+    remote_images::forget_failures();
     blocking(move || {
         if forget {
             s.forget_password(crate::vpn::KEYCHAIN_ID);
@@ -1405,7 +1466,11 @@ pub async fn cache_stats(state: St<'_>) -> Result<CacheStats> {
 #[tauri::command]
 pub async fn cache_clear(state: St<'_>) -> Result<()> {
     let s = state.inner().clone();
-    blocking(move || s.store.clear_cache()).await
+    blocking(move || {
+        remote_images::forget_all();
+        s.store.clear_cache()
+    })
+    .await
 }
 
 /// Show the unread count on the tray icon and the taskbar or dock.
@@ -1670,6 +1735,48 @@ mod tests {
         // Downloading ahead is not reading: the first real open is still the first.
         assert!(s.store.mark_opened("p", "INBOX", uid_of(3)).unwrap());
         assert!(!s.store.mark_opened("p", "INBOX", uid_of(3)).unwrap());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_a_message_that_cannot_go_out_does_not_stop_mail_coming_in() {
+        let (Ok(user), Ok(_)) = (std::env::var("RELAYINBOX_TEST_USER"), std::env::var("RELAYINBOX_TEST_PASS")) else {
+            return eprintln!("RELAYINBOX_TEST_USER not set, skipping");
+        };
+        let s = AppState::new(crate::mail::store::Store::in_memory());
+        // Mail comes in fine; the outgoing server is not there.
+        let account = Account {
+            id: "q".into(), name: "Q".into(), display_name: "Q".into(), username: user.clone(), host: "127.0.0.1".into(),
+            imap_port: 1143, smtp_port: 9, security: "starttls".into(), addresses: vec![user.clone()], signature: String::new(), signatures: Default::default(),
+            provider: String::new(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
+        };
+        s.store.save_account(&account).unwrap();
+        let outgoing = Outgoing {
+            from: user, to: vec!["someone@example.org".into()], cc: vec![], bcc: vec![], subject: "Stuck".into(), html: "<p>x</p>".into(), text: "x".into(),
+            in_reply_to: None, references: vec![], attachments: vec![],
+        };
+        let queued = run_or_queue(&s, "q", Pending::Send { outgoing: Box::new(outgoing), replied_to: None, draft: None }).unwrap();
+        assert!(queued, "with no outgoing server the message waits");
+
+        let (done, rejected) = flush(&s, "q").expect("a waiting message is not an error");
+        assert_eq!((done, rejected), (0, 0));
+        assert_eq!(s.store.outbox("q").unwrap().len(), 1, "and it is still waiting, not lost");
+        let outcome = s.with_session("q", Lane::Background, |sess| imapc::sync_folder(sess, &s.store, "q", "INBOX", 20)).expect("mail still comes in");
+        assert!(outcome.total > 0);
+        // Other changes still go through while it waits.
+        let uid = s.store.list("q", "INBOX", 1).unwrap()[0].uid;
+        let queued = run_or_queue(&s, "q", Pending::Flag { folder: "INBOX".into(), uids: vec![uid], flag: "flagged".into(), value: true }).unwrap();
+        assert!(!queued, "a star does not wait behind an unsendable message");
+        run_or_queue(&s, "q", Pending::Flag { folder: "INBOX".into(), uids: vec![uid], flag: "flagged".into(), value: false }).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_speed_test_through_a_proxy() {
+        let Ok(proxy) = std::env::var("RELAYINBOX_TEST_PROXY") else { return eprintln!("RELAYINBOX_TEST_PROXY not set, skipping") };
+        let report = tauri::async_runtime::block_on(proxy_speed(proxy)).expect("the speed test runs");
+        eprintln!("speed: first {} ms, round trip {} ms, {:.1} Mbit/s, seen as {}", report.first_ms, report.round_trip_ms, report.mbps, report.ip);
+        assert!(report.mbps > 0.0 && !report.ip.is_empty());
     }
 
     #[test]

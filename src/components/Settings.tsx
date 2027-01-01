@@ -385,6 +385,17 @@ function Privacy() {
         <Toggle label="Show images automatically through the proxy" checked={settings.proxyAutoLoad && !!proxyOn} onChange={(proxyAutoLoad) => update({ proxyAutoLoad })} />
       </Item>
 
+      <Item
+        title="Get pictures ready before you open a message"
+        text="Fetches the pictures of the newest messages through the VPN or proxy ahead of time, so they are already there when you open one. A sender can then see that a picture was fetched when the message arrived, but no longer whether or when you read it. Needs the setting above."
+      >
+        <Toggle
+          label="Get pictures ready ahead"
+          checked={settings.preloadPictures && settings.proxyAutoLoad && !!proxyOn}
+          onChange={(preloadPictures) => update(preloadPictures ? { preloadPictures, proxyAutoLoad: true } : { preloadPictures })}
+        />
+      </Item>
+
       <h3>Senders allowed to load images</h3>
       {settings.trustedSenders.length ? (
         <ul className="plain-list">

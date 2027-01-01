@@ -146,7 +146,8 @@ function Rules() {
     try {
       let filed = 0;
       for (const account of accounts) {
-        const res = await api.sync(account.id, "INBOX", 200);
+        // The whole inbox, not only the newest page of it.
+        const res = await api.sync(account.id, "INBOX", 50_000);
         filed += (await applyRules(account, res.messages)).length;
       }
       toast(filed ? `Rules filed ${filed} ${filed === 1 ? "message" : "messages"}` : "Nothing in the inbox needed filing", "ok");

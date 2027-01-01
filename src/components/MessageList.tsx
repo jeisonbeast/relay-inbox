@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, CheckCheck, CloudOff, CornerUpLeft, MailOpen, Mail, Paperclip, RefreshCw, Search, Star, Trash2, X, WifiOff } from "lucide-react";
 import { useMail, visibleConversations, activeProxy } from "../store";
 import { warm } from "../lib/letters";
@@ -9,6 +9,7 @@ import type { Conversation, Row } from "../lib/threads";
 import { Avatar, IconButton } from "./ui";
 
 let hoverTimer = 0;
+let scrollTimer = 0;
 
 const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
@@ -47,10 +48,10 @@ interface RowProps {
   onClick: (e: React.MouseEvent, index: number) => void;
 }
 
-function ConversationRow({ conv, index, showRecipient, accountName, onClick }: RowProps) {
+// Remembered, so a list of thousands only redraws the rows that actually changed.
+const ConversationRow = memo(function ConversationRow({ conv, index, showRecipient, accountName, onClick }: RowProps) {
   const open = useMail((s) => s.openKey === conv.key);
   const picked = useMail((s) => conv.rows.some((r) => s.selected.includes(rowKey(r))));
-  const selected = useMail((s) => s.selected);
   const setFlag = useMail((s) => s.setFlag);
   const m = conv.newest;
 
@@ -64,6 +65,7 @@ function ConversationRow({ conv, index, showRecipient, accountName, onClick }: R
   return (
     <li
       className={`row${open ? " is-open" : ""}${picked ? " is-picked" : ""}${conv.unread ? " is-unread" : ""}`}
+      data-i={index}
       onClick={(e) => onClick(e, index)}
       onMouseEnter={() => {
         // Resting the pointer on a conversation gets it ready, so the click shows it at once.
@@ -78,6 +80,7 @@ function ConversationRow({ conv, index, showRecipient, accountName, onClick }: R
         // Dragging a selected row takes the whole selection along.
         const all = useMail.getState();
         const pool = all.results ?? all.messages;
+        const selected = all.selected;
         dragged.rows = picked && selected.length > conv.rows.length ? pool.filter((r) => selected.includes(rowKey(r))) : conv.rows;
         e.dataTransfer.effectAllowed = "move";
         e.dataTransfer.setData("text/plain", m.subject);
@@ -122,7 +125,7 @@ function ConversationRow({ conv, index, showRecipient, accountName, onClick }: R
       {conv.unread && <span className="row-dot" aria-label="Unread" />}
     </li>
   );
-}
+});
 
 export function MessageList() {
   const s = useMail();
@@ -151,7 +154,9 @@ export function MessageList() {
   const list = useMemo(
     () => visibleConversations(s),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [s.results, s.messages, s.filter, s.selected, s.settings.conversations],
+    // The selection only matters to the Unread filter (it keeps the open message in view);
+    // leaving it out otherwise means opening a message does not rebuild the whole list.
+    [s.results, s.messages, s.filter, s.filter === "unread" ? s.selected : null, s.settings.conversations],
   );
   const pool = s.results ?? s.messages;
   const picked = pool.filter((r) => s.selected.includes(rowKey(r)));
@@ -159,7 +164,10 @@ export function MessageList() {
   // "Many" means more than the conversation that happens to be open.
   const many = picked.length > 1 && (!openConv || picked.some((r) => !openConv.rows.includes(r)));
 
-  const onRowClick = (e: React.MouseEvent, index: number) => {
+  const click = useRef<(e: React.MouseEvent, index: number) => void>(() => {});
+  // One handler for the life of the list, so rows are not redrawn just because it changed.
+  const onRowClick = useCallback((e: React.MouseEvent, index: number) => click.current(e, index), []);
+  click.current = (e: React.MouseEvent, index: number) => {
     const conv = list[index];
     const keys = conv.rows.map(rowKey);
     if (e.shiftKey && anchor.current !== null) {
@@ -175,6 +183,37 @@ export function MessageList() {
     }
     void s.open(conv);
   };
+
+  const rowsRef = useRef<HTMLUListElement>(null);
+  const listRef = useRef(list);
+  listRef.current = list;
+  const warmVisible = useCallback(() => {
+    const box = rowsRef.current?.getBoundingClientRect();
+    if (!box) return;
+    const seen = new Set<number>();
+    for (let y = box.top + 20; y < box.bottom; y += 50) {
+      const row = document.elementFromPoint(box.left + box.width / 2, y)?.closest<HTMLElement>(".row");
+      const at = row?.dataset.i;
+      if (at !== undefined) seen.add(Number(at));
+    }
+    const all = useMail.getState();
+    const rows = [...seen].map((i) => listRef.current[i]?.newest).filter((r): r is Row => !!r);
+    if (rows.length) warm(rows, all.settings, activeProxy(all));
+  }, []);
+
+  // Scrolling to the end of what is listed fetches the next older batch by itself.
+  const moreRef = useRef<HTMLLIElement>(null);
+  const canLoadMore = !s.results && s.filter === "all" && s.messages.length > 0 && s.messages.length < s.total;
+  useEffect(() => {
+    const el = moreRef.current;
+    if (!el || !canLoadMore) return;
+    const seen = new IntersectionObserver((entries) => {
+      const all = useMail.getState();
+      if (entries.some((e) => e.isIntersecting) && !all.syncing) void all.loadMore();
+    }, { rootMargin: "600px" });
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, [canLoadMore, s.messages.length, s.syncing]);
 
   const anyUnread = picked.some((m) => !m.seen);
   const showRecipient = folder?.kind === "sent" || folder?.kind === "drafts";
@@ -267,7 +306,15 @@ export function MessageList() {
         </div>
       )}
 
-      <ul className="rows">
+      <ul
+        className="rows"
+        ref={rowsRef}
+        onScroll={() => {
+          // When scrolling stops, get what is now on screen ready to open.
+          window.clearTimeout(scrollTimer);
+          scrollTimer = window.setTimeout(warmVisible, 160);
+        }}
+      >
         {list.map((c, i) => (
           <ConversationRow key={c.key} conv={c} index={i} showRecipient={showRecipient} accountName={accountName(c.newest.account)} onClick={onRowClick} />
         ))}
@@ -299,7 +346,7 @@ export function MessageList() {
           </li>
         )}
         {!s.results && s.filter === "all" && s.messages.length > 0 && s.messages.length < s.total && (
-          <li className="rows-more">
+          <li className="rows-more" ref={moreRef}>
             <button type="button" className="btn ghost" onClick={() => void s.loadMore()} disabled={s.syncing}>
               {s.syncing ? "Loading..." : `Load older messages (${(s.total - s.messages.length).toLocaleString()} more)`}
             </button>

@@ -168,16 +168,45 @@ pub fn inline_with(html: &str, get: impl Fn(&str) -> Option<String> + Sync) -> I
     Inlined { html: out.into_owned(), loaded, failed, pending: 0 }
 }
 
-/// Pictures already fetched in this session, so opening a message again, or trying again
-/// after some pictures failed, only asks for what is still missing. Kept in memory only.
-static FETCHED: std::sync::LazyLock<parking_lot::Mutex<(HashMap<String, String>, usize)>> = std::sync::LazyLock::new(Default::default);
+/// Pictures already fetched, so opening a message again, or trying again after some pictures
+/// failed, only asks for what is still missing. The newest are held in memory; all of them are
+/// also written to the local database, so a message opened yesterday shows its pictures
+/// today without asking anyone.
+static FETCHED: std::sync::LazyLock<parking_lot::Mutex<(HashMap<String, String>, usize)>> =
+    std::sync::LazyLock::new(Default::default);
 const KEEP_BYTES: usize = 48 * 1024 * 1024;
+/// Room on disk for fetched pictures before the oldest are dropped.
+const DISK_BYTES: i64 = 400 * 1024 * 1024;
 
-fn remembered(url: &str) -> Option<String> {
-    FETCHED.lock().0.get(url).cloned()
+type Get = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+type Put = Box<dyn Fn(&str, &str) + Send + Sync>;
+type Prune = Box<dyn Fn(i64) + Send + Sync>;
+
+/// Where fetched pictures are kept between runs.
+pub struct Disk {
+    pub get: Get,
+    pub put: Put,
+    pub prune: Prune,
 }
 
-fn remember(url: &str, data: &str) {
+static DISK: std::sync::OnceLock<Disk> = std::sync::OnceLock::new();
+
+/// Called once at start with the app's database.
+pub fn keep_on_disk(disk: Disk) {
+    (disk.prune)(DISK_BYTES);
+    let _ = DISK.set(disk);
+}
+
+fn remembered(url: &str) -> Option<String> {
+    if let Some(data) = FETCHED.lock().0.get(url).cloned() {
+        return Some(data);
+    }
+    let data = (DISK.get()?.get)(url)?;
+    hold(url, &data);
+    Some(data)
+}
+
+fn hold(url: &str, data: &str) {
     let mut kept = FETCHED.lock();
     if kept.1 + data.len() > KEEP_BYTES {
         // Simple and good enough: start over when full.
@@ -187,6 +216,30 @@ fn remember(url: &str, data: &str) {
     if kept.0.insert(url.to_string(), data.to_string()).is_none() {
         kept.1 += data.len();
     }
+}
+
+fn remember(url: &str, data: &str) {
+    hold(url, data);
+    if let Some(disk) = DISK.get() {
+        (disk.put)(url, data);
+        static STORED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 == 199 {
+            (disk.prune)(DISK_BYTES);
+        }
+    }
+}
+
+/// A picture that failed over one route may well arrive over another: when the VPN or proxy
+/// changes, earlier failures no longer count.
+pub fn forget_failures() {
+    BOARD.0.lock().failed.clear();
+}
+
+/// Forget every fetched picture held in memory (the database copy is cleared by its owner).
+pub fn forget_all() {
+    let mut kept = FETCHED.lock();
+    kept.0.clear();
+    kept.1 = 0;
 }
 
 /// Which pictures are being fetched right now, and which recently failed.
@@ -228,44 +281,245 @@ pub fn inline(html: &str, client: &reqwest::blocking::Client, wait: Duration, re
 
 type Fetcher = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Start fetching one picture in the background unless it is already here, already on its way,
+/// or failed a moment ago.
+fn launch(url: &str, retry: bool, fetcher: &Fetcher) {
+    if remembered(url).is_some() {
+        return;
+    }
+    let (lock, _) = &*BOARD;
+    {
+        let mut board = lock.lock();
+        if retry {
+            board.failed.remove(url);
+        }
+        if board
+            .failed
+            .get(url)
+            .is_some_and(|at| at.elapsed() < FAILED_FOR)
+            || !board.flying.insert(url.to_string())
+        {
+            return;
+        }
+    }
+    let (fetcher, url) = (fetcher.clone(), url.to_string());
+    std::thread::spawn(move || {
+        let (lock, signal) = &*BOARD;
+        {
+            let mut board = lock.lock();
+            while board.busy >= AT_ONCE {
+                signal.wait(&mut board);
+            }
+            board.busy += 1;
+        }
+        let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(&url)))
+            .ok()
+            .flatten();
+        if let Some(data) = &data {
+            remember(&url, data);
+        }
+        let mut board = lock.lock();
+        board.busy -= 1;
+        board.flying.remove(&url);
+        if data.is_none() {
+            board.failed.insert(url, std::time::Instant::now());
+        }
+        signal.notify_all();
+    });
+}
+
+// ---------- pictures handed to the window one by one ----------
+//
+// The quick way to show fetched pictures: the message keeps its small HTML, each picture's
+// address is swapped for a private one that only this app answers, and the window asks for
+// them like any web page asks for its images. Each picture appears the moment its bytes are
+// here, nothing is repacked into the message, and the window caches them itself.
+
+/// The addresses the window may use to ask this app for a picture, best first. Which one
+/// works depends on the system; the window finds out by trying. The first is a small web
+/// server on this computer only (the window fetches from it several pictures at a time, like
+/// from any website); the others go through the window's own app-address mechanism.
+pub fn picture_bases() -> Vec<String> {
+    let mut bases = Vec::new();
+    if let Some(port) = *LOCAL_PORT {
+        bases.push(format!("http://127.0.0.1:{port}"));
+    }
+    bases.extend(["relaypic://localhost", "http://relaypic.localhost", "https://relaypic.localhost"].map(String::from));
+    bases
+}
+
+/// The port of the pictures-only web server, started the first time it is asked for.
+static LOCAL_PORT: LazyLock<Option<u16>> = LazyLock::new(|| {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = serve_local(stream);
+            });
+        }
+    });
+    Some(port)
+});
+
+/// One connection from the window: answer picture requests until it hangs up. Nothing but
+/// `GET /<ticket>` is understood, and only tickets this app issued get an answer.
+fn serve_local(stream: std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::{BufRead, Write};
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_nodelay(true)?;
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    let mut out = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.len() > 4096 {
+            return Ok(());
+        }
+        let mut parts = line.split_whitespace();
+        let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        // Headers are read and ignored.
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header)? == 0 || header.len() > 8192 {
+                return Ok(());
+            }
+            if header == "\r\n" || header == "\n" {
+                break;
+            }
+        }
+        let id = path.trim_start_matches('/').split('?').next().unwrap_or("");
+        let found = if method == "GET" { picture(id) } else { None };
+        match found {
+            Some((bytes, mime)) => {
+                write!(out, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: private, max-age=86400\r\nX-Content-Type-Options: nosniff\r\n\r\n", bytes.len())?;
+                out.write_all(&bytes)?;
+            }
+            None => out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n")?,
+        }
+        out.flush()?;
+    }
+}
+
+/// A picture the window may ask for: where it really lives and which proxy fetches it.
+static TICKETS: LazyLock<parking_lot::Mutex<HashMap<String, (String, String)>>> =
+    LazyLock::new(Default::default);
+/// Keys nobody outside this run of the app knows, so a ticket cannot be guessed or forged by
+/// the author of a message.
+static KEYS: LazyLock<(std::hash::RandomState, std::hash::RandomState)> =
+    LazyLock::new(Default::default);
+
+fn ticket(url: &str, proxy: &str) -> String {
+    use std::hash::BuildHasher;
+    let id = format!(
+        "{:016x}{:016x}",
+        KEYS.0.hash_one((url, proxy)),
+        KEYS.1.hash_one((proxy, url))
+    );
+    let mut tickets = TICKETS.lock();
+    if tickets.len() > 20_000 {
+        tickets.clear();
+    }
+    tickets.insert(id.clone(), (url.to_string(), proxy.to_string()));
+    id
+}
+
+/// Swap every remote picture in a message for a private address under `base`. With `start`
+/// the fetches begin now, all together; without it a picture is fetched when the window
+/// first asks for it. Returns the new HTML and, for each private address, the real one.
+pub fn by_ticket(
+    html: &str,
+    base: &str,
+    proxy: &str,
+    start: bool,
+    retry: bool,
+) -> (String, Vec<(String, String)>) {
+    let urls = picture_urls(html);
+    let mut private: HashMap<String, String> = HashMap::new();
+    let mut sources = Vec::new();
+    let fetcher = if start || retry {
+        fetcher_for(proxy)
+    } else {
+        None
+    };
+    for url in &urls {
+        let address = format!("{base}/{}", ticket(url, proxy));
+        if retry {
+            BOARD.0.lock().failed.remove(url);
+        }
+        if let (true, Some(fetcher)) = (start, &fetcher) {
+            launch(url, retry, fetcher);
+        }
+        sources.push((address.clone(), url.clone()));
+        private.insert(url.clone(), address);
+    }
+    let pick = |raw: &str| private.get(&unescape(raw)).cloned();
+    let step = IMG_SRC.replace_all(html, |c: &regex::Captures| {
+        format!(
+            "{}{}{}",
+            &c[1],
+            pick(&c[2]).unwrap_or_else(|| BLANK.to_string()),
+            &c[3]
+        )
+    });
+    let out = CSS_URL.replace_all(&step, |c: &regex::Captures| match pick(&c[1]) {
+        Some(address) => format!("url({address})"),
+        None => "none".to_string(),
+    });
+    (out.into_owned(), sources)
+}
+
+fn fetcher_for(proxy: &str) -> Option<Fetcher> {
+    let client = client(proxy).ok()?;
+    Some(std::sync::Arc::new(move |url: &str| fetch(&client, url)))
+}
+
+/// What to send the window for one picture request: the bytes and their type, or nothing.
+/// Waits for a picture that is still on its way.
+pub fn picture(id: &str) -> Option<(Vec<u8>, String)> {
+    // RELAYINBOX_NO_PICTURE_ADDRESSES=1 switches this whole path off: the window then finds
+    // that it does not work and packs pictures into the message as before.
+    if std::env::var_os("RELAYINBOX_NO_PICTURE_ADDRESSES").is_some() {
+        return None;
+    }
+    if id == "probe" {
+        use base64::Engine;
+        let gif = base64::engine::general_purpose::STANDARD
+            .decode(BLANK.split(',').nth(1)?)
+            .ok()?;
+        return Some((gif, "image/gif".into()));
+    }
+    let (url, proxy) = TICKETS.lock().get(id).cloned()?;
+    if remembered(&url).is_none() {
+        // Not asked for yet (the message was prepared ahead): fetch it now.
+        if let Some(fetcher) = fetcher_for(&proxy) {
+            launch(&url, false, &fetcher);
+        }
+        let (lock, signal) = &*BOARD;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let mut board = lock.lock();
+        while board.flying.contains(&url) && std::time::Instant::now() < deadline {
+            signal.wait_until(&mut board, deadline);
+        }
+    }
+    let data = remembered(&url)?;
+    let (head, body) = data.strip_prefix("data:")?.split_once(";base64,")?;
+    if !head.starts_with("image/") {
+        return None;
+    }
+    use base64::Engine;
+    Some((
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .ok()?,
+        head.to_string(),
+    ))
+}
+
 fn inline_using(html: &str, wait: Duration, retry: bool, fetcher: Fetcher) -> Inlined {
     let urls = picture_urls(html);
     let (lock, signal) = &*BOARD;
     for url in &urls {
-        if remembered(url).is_some() {
-            continue;
-        }
-        {
-            let mut board = lock.lock();
-            if retry {
-                board.failed.remove(url);
-            }
-            if board.failed.get(url).is_some_and(|at| at.elapsed() < FAILED_FOR) || !board.flying.insert(url.clone()) {
-                continue;
-            }
-        }
-        let (fetcher, url) = (fetcher.clone(), url.clone());
-        std::thread::spawn(move || {
-            let (lock, signal) = &*BOARD;
-            {
-                let mut board = lock.lock();
-                while board.busy >= AT_ONCE {
-                    signal.wait(&mut board);
-                }
-                board.busy += 1;
-            }
-            let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(&url))).ok().flatten();
-            if let Some(data) = &data {
-                remember(&url, data);
-            }
-            let mut board = lock.lock();
-            board.busy -= 1;
-            board.flying.remove(&url);
-            if data.is_none() {
-                board.failed.insert(url, std::time::Instant::now());
-            }
-            signal.notify_all();
-        });
+        launch(url, retry, &fetcher);
     }
 
     // Come back as soon as there is something new to show: when the first picture of this
@@ -391,6 +645,47 @@ mod tests {
     }
 
     /// A tiny web server on a free port, to prove pictures really are fetched and encoded.
+    #[test]
+    fn pictures_get_private_addresses_only_this_app_answers() {
+        let html = r#"<p>Hi</p><img src="https://cdn.example/a.png?x=1&amp;y=2"><div style="background:url(https://cdn.example/b.png)">x</div><img src="https://cdn.example/a.png?x=1&amp;y=2">"#;
+        // Nothing is fetched when the message is only being prepared.
+        let (out, sources) = by_ticket(html, "relaypic://localhost", "127.0.0.1:9", false, false);
+        assert!(!out.contains("cdn.example"), "{out}");
+        assert_eq!(sources.len(), 2, "each picture once");
+        assert_eq!(out.matches(&sources[0].0).count(), 2, "the repeated picture shares one address");
+        assert_eq!(sources[0].1, "https://cdn.example/a.png?x=1&y=2", "the real address is kept for forwarding");
+        assert!(BOARD.0.lock().flying.iter().all(|u| !u.contains("cdn.example")));
+        // The same picture gets the same address again, so the window's own cache works.
+        assert_eq!(by_ticket(html, "relaypic://localhost", "127.0.0.1:9", false, false).0, out);
+
+        // An address nobody issued gets nothing, whatever it looks like.
+        assert!(picture("00000000000000000000000000000000").is_none());
+        assert!(picture("../../etc/passwd").is_none());
+        assert!(picture("https://cdn.example/a.png").is_none());
+        assert!(picture("probe").is_some_and(|(bytes, mime)| mime == "image/gif" && bytes.starts_with(b"GIF")));
+    }
+
+    #[test]
+    fn the_local_picture_server_answers_the_window() {
+        use std::io::{Read, Write};
+        let base = picture_bases().into_iter().find(|b| b.starts_with("http://127.0.0.1:")).expect("the local server is up");
+        let mut stream = std::net::TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Two requests on one connection: a real one, then one for something it never issued.
+        stream.write_all(b"GET /probe HTTP/1.1\r\nHost: x\r\n\r\nGET /nope HTTP/1.1\r\nHost: x\r\n\r\nPOST /probe HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        while got.windows(3).filter(|w| w == b"404").count() < 2 {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed early: {}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("Content-Type: image/gif") && text.contains("GIF89a"));
+        assert_eq!(text.matches("HTTP/1.1 404").count(), 2, "unknown pictures and anything but GET get nothing");
+    }
+
     #[test]
     fn pictures_fill_in_as_they_arrive() {
         use std::sync::atomic::{AtomicUsize, Ordering};

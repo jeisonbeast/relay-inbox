@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { warm } from "./lib/letters";
+import { forgetLetters, warm } from "./lib/letters";
+import { probePictures } from "./lib/pictures";
 import { api, errorText } from "./api";
 import { defaultSettings, mergeSettings } from "./types";
 import type { Account, Draft, Folder, FolderKind, LinkReport, MessageDetail, Outgoing, ScheduledMessage, Settings, VpnStatus } from "./types";
@@ -22,7 +23,12 @@ export type Filter = "all" | "unread" | "starred";
 export type Scope = "folder" | "everywhere";
 type MoveTarget = { kind: FolderKind } | { path: string; name: string };
 
-const PAGE = 100;
+// How many messages of a folder are listed: a first screenful at once, then older ones in
+// steps, by themselves up to FILL_TO and beyond that as you scroll.
+const PAGE = 200;
+const MORE = 500;
+const FILL_TO = 5000;
+let fillTimer = 0;
 let toastId = 0;
 let draftKey = 0;
 
@@ -149,6 +155,15 @@ export function visibleConversations(s: Pick<State, "results" | "messages" | "fi
 }
 
 const byDate = (a: Row, b: Row) => b.date - a.date || b.uid - a.uid;
+
+/** Record the VPN's state. Messages prepared for the old route are prepared again. */
+function vpnChanged(vpn: VpnStatus) {
+  const was = useMail.getState().vpn;
+  const moved = was.connected !== vpn.connected || was.port !== vpn.port;
+  if (moved) forgetLetters();
+  useMail.setState({ vpn });
+  if (moved && vpn.connected) window.setTimeout(warmTop, 0);
+}
 
 const fetching = new Map<string, Promise<void>>();
 
@@ -281,8 +296,8 @@ export const useMail = create<State>((set, get) => {
     }).catch(() => {});
   };
 
-  const loadCached = async (): Promise<Row[]> => {
-    const lists = await Promise.all(viewSources().map((v) => api.cached(v.account, v.folder, get().limit).catch(() => [] as Row[])));
+  const loadCached = async (limit = get().limit): Promise<Row[]> => {
+    const lists = await Promise.all(viewSources().map((v) => api.cached(v.account, v.folder, limit).catch(() => [] as Row[])));
     return lists.flat().sort(byDate);
   };
 
@@ -317,6 +332,9 @@ export const useMail = create<State>((set, get) => {
     toasts: [],
 
     async init() {
+      // Find out how this system lets the window ask for pictures; ready long before the
+      // first message is opened.
+      void probePictures();
       try {
         const raw = await api.getSettings();
         if (raw) set({ settings: mergeSettings(JSON.parse(raw)) });
@@ -426,9 +444,12 @@ export const useMail = create<State>((set, get) => {
         query: "", results: null, filter: "all", scope: "folder", messages: [], total: 0,
       });
       const key = viewKey();
-      const cached = await loadCached();
+      window.clearTimeout(fillTimer);
+      // Everything already on this computer is listed at once, not just the first page.
+      const cached = await loadCached(FILL_TO);
       if (viewKey() === key) {
-        set({ messages: cached });
+        const sources = Math.max(1, viewSources().length);
+        set({ messages: cached, limit: Math.max(PAGE, Math.min(FILL_TO, Math.ceil(cached.length / sources))) });
         warmTop();
       }
       await get().sync();
@@ -446,6 +467,15 @@ export const useMail = create<State>((set, get) => {
           set({ messages: results.flatMap((r) => r.messages).sort(byDate), total: results.reduce((n, r) => n + r.total, 0), offline: null });
           reanchor();
           await enforceBlocked();
+          // A folder with more mail than is listed keeps filling in by itself, a batch at a
+          // time, until all of it is there (or FILL_TO, past which scrolling asks for more).
+          window.clearTimeout(fillTimer);
+          const limit = get().limit;
+          if (limit < FILL_TO && results.some((r) => r.total > limit && r.messages.length >= limit)) {
+            fillTimer = window.setTimeout(() => {
+              if (viewKey() === key && !get().syncing) void get().loadMore();
+            }, 200);
+          }
         }
         for (const v of sources) void prefetch(v.account, v.folder, 200);
         if (results.some((r) => r.rejected > 0)) {
@@ -489,7 +519,8 @@ export const useMail = create<State>((set, get) => {
     },
 
     async loadMore() {
-      set((s) => ({ limit: s.limit + PAGE }));
+      window.clearTimeout(fillTimer);
+      set((s) => ({ limit: s.limit + MORE }));
       await get().sync();
     },
 
@@ -884,18 +915,18 @@ export const useMail = create<State>((set, get) => {
 
     async refreshVpn() {
       try {
-        set({ vpn: await api.vpnStatus() });
+        vpnChanged(await api.vpnStatus());
       } catch {
         // Not worth surfacing.
       }
     },
 
     async connectVpn(config) {
-      set({ vpn: await api.vpnConnect(config ?? null) });
+      vpnChanged(await api.vpnConnect(config ?? null));
     },
 
     async disconnectVpn(forget = false) {
-      set({ vpn: await api.vpnDisconnect(forget) });
+      vpnChanged(await api.vpnDisconnect(forget));
     },
 
     async refreshScheduled() {
@@ -943,8 +974,11 @@ export function accountOf(s: Pick<State, "accounts">, id: string): Account | und
  * If the VPN is meant to be on but is not connected, the answer is a dead address on purpose:
  * loading fails instead of quietly going out without the VPN.
  */
+/** Where pictures and links are pointed while the VPN is expected but not up: nowhere. */
+export const HELD_BACK = "socks5://127.0.0.1:9";
+
 export function activeProxy(s: Pick<State, "settings" | "vpn"> = useMail.getState()): string {
   if (s.vpn.connected) return `socks5://127.0.0.1:${s.vpn.port}`;
-  if (s.settings.vpnAutoConnect && s.vpn.hasConfig) return "socks5://127.0.0.1:9";
+  if (s.settings.vpnAutoConnect && s.vpn.hasConfig) return HELD_BACK;
   return s.settings.imageProxy.trim();
 }

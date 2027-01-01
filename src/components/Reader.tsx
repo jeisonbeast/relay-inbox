@@ -20,6 +20,7 @@ import { LabelChip } from "./MessageList";
 import { MailFrame } from "./MailFrame";
 import { openLink } from "../lib/links";
 import { letterKey, noteOpened, ready, recall, remember } from "../lib/letters";
+import { pictureBase } from "../lib/pictures";
 import { WhenDialog } from "./WhenDialog";
 import { AlarmClock } from "lucide-react";
 
@@ -356,6 +357,16 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
   const [images, setImages] = useState<boolean | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [fetchingPictures, setFetchingPictures] = useState(false);
+  // Pictures handed over one by one report their own progress from inside the message.
+  const [pics, setPics] = useState({ left: 0, failed: 0 });
+  const [frameAttempt, setFrameAttempt] = useState(0);
+  // "On the way" is only worth saying when it lasts; quick pictures should not flash a notice.
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!pics.left) return setSlow(false);
+    const timer = window.setTimeout(() => setSlow(true), 600);
+    return () => window.clearTimeout(timer);
+  }, [pics.left > 0]);
   const lastAttempt = useRef(0);
   const proxy = activeProxy(s);
   const loadImages = images ?? (!s.settings.blockImages || trusted || (!!proxy && s.settings.proxyAutoLoad));
@@ -405,8 +416,28 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
     }
 
     const fullKey = letterKey(row, true, clean, true);
+    const base = pictureBase();
+    if (base) {
+      // The quick path: the message points at its pictures and the window asks the app for
+      // each one, so every picture shows the moment it is here. A version prepared ahead is
+      // on screen at once; the call below starts (or restarts) the fetching either way.
+      const have = retry ? null : recall(fullKey);
+      if (have?.pictureSources) show(have);
+      setFetchingPictures(false);
+      api
+        .message(row.account, row.folder, row.uid, true, clean, proxy, retry, false, 0, base, true)
+        .then((d) => {
+          remember(fullKey, d);
+          show(d);
+          if (retry && live) setFrameAttempt(attempt);
+        })
+        .catch((e) => live && setError(errorText(e)));
+      return () => {
+        live = false;
+      };
+    }
     const full = retry ? null : recall(fullKey);
-    if (full) {
+    if (full && !full.pictureSources?.length) {
       noteOpened(row, clean);
       show(full);
       setFetchingPictures(false);
@@ -618,6 +649,22 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
             </div>
           )}
 
+          {slow && pics.left > 0 && (
+            <div className="notice">
+              <ImageOff size={15} />
+              <span>{plural(pics.left, "more picture")} on the way through the {s.vpn.connected ? "VPN" : "proxy"}...</span>
+            </div>
+          )}
+          {!!detail.pictureSources?.length && pics.failed > 0 && pics.left === 0 && (
+            <div className="notice">
+              <ImageOff size={15} />
+              <span>
+                {plural(pics.failed, "picture")} did not arrive through the {s.vpn.connected ? "VPN" : "proxy"}. Nothing was fetched any other way.
+              </span>
+              <button type="button" onClick={() => setAttempt((n) => n + 1)}>Try again</button>
+            </div>
+          )}
+
           {detail.imagesProxied && detail.imagesFailed > 0 && !(detail.imagesPending ?? 0) && (
             <div className="notice">
               <ImageOff size={15} />
@@ -630,7 +677,16 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
 
           <div className={`letter-body${detail.isHtml ? " is-html" : ""}${invert ? " is-inverted" : ""}`}>
             {/* Proxied pictures arrive embedded, so the frame stays cut off from the network. */}
-            <MailFrame html={detail.html} themed={!detail.isHtml} allowRemote={detail.imagesLoaded && !detail.imagesProxied} invert={invert} onLink={(h) => void onLink(h)} />
+            <MailFrame
+              html={detail.html}
+              themed={!detail.isHtml}
+              allowRemote={detail.imagesLoaded && !detail.imagesProxied}
+              invert={invert}
+              onLink={(h) => void onLink(h)}
+              pictureBase={detail.pictureSources?.length ? pictureBase() : null}
+              onPictures={(left, failed) => setPics((was) => (was.left === left && was.failed === failed ? was : { left, failed }))}
+              attempt={frameAttempt}
+            />
           </div>
 
           {detail.attachments.length > 0 && (

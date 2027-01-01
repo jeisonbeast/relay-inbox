@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS favicons (
     domain TEXT PRIMARY KEY, data TEXT NOT NULL, fetched INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pictures (
+    url TEXT PRIMARY KEY, data TEXT NOT NULL, stored_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS privacy_stats (
     day TEXT PRIMARY KEY,
     trackers INTEGER NOT NULL DEFAULT 0, links INTEGER NOT NULL DEFAULT 0, images INTEGER NOT NULL DEFAULT 0,
@@ -501,7 +504,7 @@ impl Store {
 
     pub fn clear_cache(&self) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute_batch("DELETE FROM messages; DELETE FROM bodies; DELETE FROM folder_state;")?;
+        conn.execute_batch("DELETE FROM messages; DELETE FROM bodies; DELETE FROM folder_state; DELETE FROM pictures;")?;
         conn.execute_batch("VACUUM;")?;
         Ok(())
     }
@@ -630,6 +633,51 @@ impl Store {
         Ok(())
     }
 
+    // ---- pictures fetched through the VPN or a proxy ----
+
+    /// A picture fetched earlier, if it is still fresh. Kept for a month.
+    pub fn picture(&self, url: &str) -> Result<Option<String>> {
+        let oldest = chrono::Utc::now().timestamp() - 30 * 86_400;
+        Ok(self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT data FROM pictures WHERE url = ?1 AND stored_at > ?2",
+                params![url, oldest],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_picture(&self, url: &str, data: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO pictures (url, data, stored_at) VALUES (?1, ?2, ?3) ON CONFLICT(url) DO UPDATE SET data = excluded.data, stored_at = excluded.stored_at",
+            params![url, data, chrono::Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    /// Drop pictures older than a month, then the oldest ones until the rest fit.
+    pub fn prune_pictures(&self, max_bytes: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM pictures WHERE stored_at <= ?1",
+            params![chrono::Utc::now().timestamp() - 30 * 86_400],
+        )?;
+        for _ in 0..50 {
+            let bytes: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM pictures",
+                [],
+                |r| r.get(0),
+            )?;
+            if bytes <= max_bytes {
+                break;
+            }
+            conn.execute("DELETE FROM pictures WHERE rowid IN (SELECT rowid FROM pictures ORDER BY stored_at LIMIT 200)", [])?;
+        }
+        Ok(())
+    }
+
     pub fn clear_favicons(&self) -> Result<()> {
         self.conn.lock().execute("DELETE FROM favicons", [])?;
         Ok(())
@@ -707,6 +755,27 @@ mod tests {
         assert!(s.by_uids("a", "INBOX", &[1]).unwrap()[0].seen);
         s.remove("a", "INBOX", &[2]).unwrap();
         assert_eq!(s.known_uids("a", "INBOX").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fetched_pictures_are_kept_and_trimmed() {
+        let s = Store::in_memory();
+        assert!(s.picture("https://a.example/1.png").unwrap().is_none());
+        s.set_picture("https://a.example/1.png", "data:image/png;base64,AAAA")
+            .unwrap();
+        s.set_picture("https://a.example/2.png", &"x".repeat(5000))
+            .unwrap();
+        assert_eq!(
+            s.picture("https://a.example/1.png").unwrap().as_deref(),
+            Some("data:image/png;base64,AAAA")
+        );
+        s.prune_pictures(1_000_000).unwrap();
+        assert!(s.picture("https://a.example/2.png").unwrap().is_some());
+        s.prune_pictures(10).unwrap();
+        assert!(s.picture("https://a.example/2.png").unwrap().is_none());
+        s.set_picture("https://a.example/3.png", "d").unwrap();
+        s.clear_cache().unwrap();
+        assert!(s.picture("https://a.example/3.png").unwrap().is_none());
     }
 
     #[test]
