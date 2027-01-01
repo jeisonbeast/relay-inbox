@@ -3,6 +3,11 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.5.4 — 2027-01-01
+
+### Fixed
+- **The subject no longer appears a second time inside the message.** Many senders put the subject in the message's hidden page title; its words were being shown as the first line of the mail. Titles are now left out, as in any other mail app.
+
 ## 0.5.3 — 2026-12-31
 
 Messages open at once.

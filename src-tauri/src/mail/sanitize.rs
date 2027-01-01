@@ -110,6 +110,9 @@ pub fn sanitize_html(html: &str, cid_images: &HashMap<String, String>, opts: Opt
         "style", "align", "valign", "bgcolor", "width", "height", "border", "cellpadding", "cellspacing",
         "color", "dir", "lang", "title", "face", "size", "role", "nowrap",
     ]);
+    // A page title belongs in a browser tab, not in the message. Without this its words are
+    // kept when the tag is dropped, and the subject shows up again as the first line of the mail.
+    b.add_clean_content_tags(["title"]);
     b.add_tag_attributes("a", ["name", "target"]);
     b.add_tag_attributes("img", ["border", "hspace", "vspace"]);
     b.url_schemes(HashSet::from(["http", "https", "mailto", "tel", "data", "cid"]));
@@ -213,6 +216,16 @@ mod tests {
 
     fn run(html: &str, load: bool) -> (String, PrivacyReport) {
         sanitize_html(html, &HashMap::new(), Options { load_images: load, clean_links: true })
+    }
+
+    #[test]
+    fn the_page_title_is_not_shown_in_the_message() {
+        let (out, _) = run("<html><head><title>Your order has shipped</title><style>p{color:red}</style></head><body><p>Hello</p><TITLE>again</TITLE></body></html>", true);
+        assert!(!out.contains("Your order has shipped") && !out.contains("again"), "{out}");
+        assert!(out.contains("Hello"));
+        // A title attribute (the hover text on a link) is something else and stays.
+        let (out, _) = run(r#"<a href="https://example.com/" title="Open the page">link</a>"#, true);
+        assert!(out.contains(r#"title="Open the page""#));
     }
 
     #[test]

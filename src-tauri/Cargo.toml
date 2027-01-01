@@ -1,6 +1,6 @@
 [package]
 name = "relay-inbox"
-version = "0.5.3"
+version = "0.5.4"
 description = "A desktop mail client for Proton Mail Bridge"
 authors = ["Jeison Santana"]
 license = "MIT"
