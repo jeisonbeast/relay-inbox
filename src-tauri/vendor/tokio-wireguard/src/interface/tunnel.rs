@@ -61,6 +61,10 @@ impl Tunnel {
             }
         };
         socket.set_nonblocking(true)?;
+        // Relay Inbox change: room for a burst of packets while the loop is busy. With the
+        // system default a fast download overflows the socket and packets are lost.
+        let _ = socket.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = socket.set_send_buffer_size(1024 * 1024);
 
         let socket = UdpSocket::from_std(socket.into())?;
         let mut tunnel = Tunnel {

@@ -94,6 +94,9 @@ pub trait ToInterface {
 }
 
 struct Shared {
+    /// Relay Inbox change: set while a request to run a round is already on its way, so a
+    /// busy socket asks once instead of once per read and write.
+    wake_pending: AtomicBool,
     is_closed: AtomicBool,
     notify_closed: Notify,
     options: Options,
@@ -201,6 +204,7 @@ impl Interface {
 
         let mut close = Close::No;
         let shared = Arc::new(Shared {
+            wake_pending: AtomicBool::new(false),
             is_closed: AtomicBool::new(false),
             notify_closed: Notify::new(),
             options,
@@ -217,6 +221,10 @@ impl Interface {
 
         tokio::spawn(async move {
             tokio::pin!(poll);
+            // Relay Inbox change: "run a round now" used to be asked for by setting the timer
+            // to the present moment, but the runtime's timers tick once a millisecond, so
+            // every packet waited for the next tick. A plain flag has no such wait.
+            let mut poll_now = true;
             loop {
                 #[derive(Debug)]
                 enum Select {
@@ -233,7 +241,7 @@ impl Interface {
                     let send = tunnel.socket().poll_send_ready(cx);
                     let can_send = device.can_send();
 
-                    if let Poll::Ready(()) = poll.as_mut().poll(cx) {
+                    if poll_now || poll.as_mut().poll(cx).is_ready() {
                         Poll::Ready(Select::Poll)
                     } else if let (Poll::Ready(Some(message)), Close::No) =
                         (rx.poll_recv(cx), close)
@@ -255,12 +263,25 @@ impl Interface {
 
                 match selected {
                     Select::Poll => {
+                        poll_now = false;
+                        shared.0.wake_pending.store(false, Ordering::Release);
                         let wait = sockets.with(|s| {
                             let now = smoltcp::time::Instant::now();
                             interface.poll(now, &mut device, s);
                             interface.poll_delay(now, s).map(time::Duration::from)
                         });
+                        // Relay Inbox change: what this round produced goes out now, ahead of
+                        // anything else that is waiting for the loop.
+                        for _ in 0..256 {
+                            match device.dequeue_sent() {
+                                Some(packet) => {
+                                    tunnel.send(packet, |_| true).await;
+                                }
+                                None => break,
+                            }
+                        }
                         match wait {
+                            Some(wait) if wait.is_zero() => poll_now = true,
                             Some(wait) => poll.as_mut().reset(time::Instant::now() + wait),
                             None => {
                                 poll.as_mut()
@@ -273,11 +294,11 @@ impl Interface {
                     }
                     Select::Message(Message::Tcp(socket)) => {
                         sockets.register_tcp(socket);
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
                     Select::Message(Message::Udp(socket)) => {
                         sockets.register_udp(socket);
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
                     Select::Message(Message::TcpConnect {
                         socket,
@@ -295,7 +316,7 @@ impl Interface {
                                 .ok();
                         }
                         sockets.register_tcp(socket);
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
                     Select::Message(Message::AddPeer { config, result }) => {
                         result.send(tunnel.add_peer(config)).ok();
@@ -306,23 +327,40 @@ impl Interface {
                     Select::Message(Message::Close) => {
                         close = Close::Requested;
                         sockets.close();
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
                     Select::Message(Message::Wake) => {
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
                     Select::Recv => {
-                        if let Some(packet) = tunnel.recv().await {
-                            device.enqueue_received(packet);
-                            // Relay Inbox change: handle the packet now. Without this it sat
-                            // in the queue until the next scheduled round, which could be a
-                            // second away and made every connection crawl.
-                            poll.as_mut().reset(time::Instant::now());
+                        // Relay Inbox change: take everything that has arrived in one go
+                        // (the original took one packet per round), then handle it now.
+                        // Without the reset a packet sat in the queue until the next
+                        // scheduled round, which could be a second away.
+                        let mut any = false;
+                        for _ in 0..64 {
+                            match tunnel.recv().await {
+                                Some(packet) => {
+                                    device.enqueue_received(packet);
+                                    any = true;
+                                }
+                                None => break,
+                            }
+                        }
+                        if any {
+                            poll_now = true;
                         }
                     }
                     Select::Send => {
-                        if let Some(packet) = device.dequeue_sent() {
-                            tunnel.send(packet, |_| true).await;
+                        // Relay Inbox change: send everything that is waiting, not one
+                        // packet per round.
+                        for _ in 0..64 {
+                            match device.dequeue_sent() {
+                                Some(packet) => {
+                                    tunnel.send(packet, |_| true).await;
+                                }
+                                None => break,
+                            }
                         }
                     }
                     Select::Timers => tunnel.update_timers().await,
@@ -359,7 +397,9 @@ impl Interface {
     /// Relay Inbox change: ask the packet loop to run now instead of at its next scheduled
     /// round, because a socket has new data to send or has made room to receive.
     pub(crate) fn wake(&self) {
-        self.tx.send(Message::Wake).ok();
+        if !self.shared.wake_pending.swap(true, Ordering::AcqRel) {
+            self.tx.send(Message::Wake).ok();
+        }
     }
 
     pub(crate) fn error() -> io::Error {

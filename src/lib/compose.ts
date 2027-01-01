@@ -53,7 +53,8 @@ export function reply(account: Account, detail: MessageDetail, all: boolean): Ne
       .map(formatAddress);
   }
   const quoted =
-    `<br><br><div class="quote-intro">On ${escapeHtml(fullDate(detail.date))}, ${escapeHtml(displayName(detail.from))} wrote:</div>` +
+    // A message without a date of its own gets no "On ," with nothing after it.
+    `<br><br><div class="quote-intro">${detail.date ? `On ${escapeHtml(fullDate(detail.date))}, ` : ""}${escapeHtml(displayName(detail.from))} wrote:</div>` +
     `<blockquote style="margin:8px 0 0;padding-left:12px;border-left:2px solid #c9c6bf;color:#555">${detail.html}</blockquote>`;
   const from = pickFrom(account, detail);
   return {
@@ -73,7 +74,7 @@ export function forward(account: Account, detail: MessageDetail): NewDraft {
   const header =
     `<br><br><div class="quote-intro">---------- Forwarded message ----------<br>` +
     line("From", formatAddress(detail.from)) +
-    line("Date", fullDate(detail.date)) +
+    (detail.date ? line("Date", fullDate(detail.date)) : "") +
     line("Subject", detail.subject) +
     line("To", detail.to.map(formatAddress).join(", ")) +
     line("Cc", detail.cc.map(formatAddress).join(", ")) +

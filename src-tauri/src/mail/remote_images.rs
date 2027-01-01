@@ -40,17 +40,32 @@ pub fn normalise_proxy(input: &str) -> Result<String> {
     Ok(format!("{scheme}{}", &with_scheme[with_scheme.find("://").unwrap_or(0)..]))
 }
 
+/// The web client for a proxy. One is kept per proxy and reused, so connections that are
+/// already open to a sender's picture host serve the next picture, and the next message,
+/// without a new handshake. Through a VPN each handshake costs several round trips.
 pub fn client(proxy: &str) -> Result<reqwest::blocking::Client> {
-    let proxy = reqwest::Proxy::all(normalise_proxy(proxy)?).map_err(|e| Error::msg(format!("That proxy address is not valid: {e}")))?;
-    Ok(reqwest::blocking::Client::builder()
-        .proxy(proxy)
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(6))
+    static KEPT: parking_lot::Mutex<Option<(String, reqwest::blocking::Client)>> = parking_lot::Mutex::new(None);
+    let address = normalise_proxy(proxy)?;
+    if let Some((kept, client)) = KEPT.lock().as_ref() {
+        if *kept == address {
+            return Ok(client.clone());
+        }
+    }
+    let through = reqwest::Proxy::all(&address).map_err(|e| Error::msg(format!("That proxy address is not valid: {e}")))?;
+    let client = reqwest::blocking::Client::builder()
+        .proxy(through)
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(8))
+        .pool_idle_timeout(Duration::from_secs(120))
+        .pool_max_idle_per_host(12)
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::limited(4))
         // Look like any browser, send nothing that identifies this machine.
         .user_agent("Mozilla/5.0")
         .referer(false)
-        .build()?)
+        .build()?;
+    *KEPT.lock() = Some((address, client.clone()));
+    Ok(client)
 }
 
 /// Addresses that only mean something on this machine or network. A proxy would resolve them
@@ -184,7 +199,9 @@ struct Board {
 }
 
 static BOARD: std::sync::LazyLock<(parking_lot::Mutex<Board>, parking_lot::Condvar)> = std::sync::LazyLock::new(Default::default);
-const AT_ONCE: usize = 12;
+const AT_ONCE: usize = 16;
+/// After the first picture of a round arrives, how long to collect others before answering.
+const GATHER: Duration = Duration::from_millis(180);
 /// A picture that failed is not asked for again for this long, unless the person says so.
 const FAILED_FOR: Duration = Duration::from_secs(300);
 
@@ -251,15 +268,26 @@ fn inline_using(html: &str, wait: Duration, retry: bool, fetcher: Fetcher) -> In
         });
     }
 
+    // Come back as soon as there is something new to show: when the first picture of this
+    // round lands, give its neighbours a moment to land too, then answer. Waiting out the
+    // whole allowance each time made fast pictures appear in slow, even steps.
     let deadline = std::time::Instant::now() + wait;
     let pending = {
         let mut board = lock.lock();
+        let mut at_start: Option<usize> = None;
+        let mut until = deadline;
         loop {
             let left = urls.iter().filter(|u| board.flying.contains(*u)).count();
-            if left == 0 || std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if left == 0 || now >= until {
                 break left as u32;
             }
-            signal.wait_until(&mut board, deadline);
+            match at_start {
+                None => at_start = Some(left),
+                Some(start) if left < start && until == deadline => until = deadline.min(now + GATHER),
+                Some(_) => {}
+            }
+            signal.wait_until(&mut board, until);
         }
     };
     let mut done = inline_with(html, remembered);

@@ -174,6 +174,10 @@ pub async fn start(config: WgConfig) -> Result<Tunnel> {
 
 /// One SOCKS5 conversation: no sign-in, CONNECT only, which is all the app's own clients use.
 async fn serve(mut client: tokio::net::TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
+    // Pass every piece on at once. Left on, the system holds a small piece back until the
+    // previous one is acknowledged, which the other side delays by up to 40 ms: that wait was
+    // added to every step of every secure handshake.
+    let _ = client.set_nodelay(true);
     let refuse = |code: u8| [5u8, code, 0, 1, 0, 0, 0, 0, 0, 0];
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
@@ -225,13 +229,16 @@ async fn serve(mut client: tokio::net::TcpStream, shared: Arc<Shared>) -> std::i
     let connect = tokio_wireguard::TcpStream::connect(SocketAddr::new(ip, port), &shared.interface);
     let mut remote = match tokio::time::timeout(Duration::from_secs(20), connect).await {
         Ok(Ok(stream)) => stream,
-        _ => {
+        other => {
+            if cfg!(test) {
+                eprintln!("tunnel connect to {ip}:{port} failed: {:?}", other.map(|r| r.map(|_| ())));
+            }
             client.write_all(&refuse(5)).await?;
             return Ok(());
         }
     };
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, 64 * 1024, 64 * 1024).await;
     Ok(())
 }
 
@@ -246,7 +253,7 @@ async fn resolve(shared: &Shared, name: &str) -> Result<IpAddr> {
     let failed = || Error::msg(format!("{wanted} could not be looked up through the VPN."));
     let (query, reply) = ask(shared, &wanted).await.ok_or_else(failed)?;
     let ip = dns_answer(&reply, &query[..2]).ok_or_else(failed)?;
-    shared.names.lock().insert(wanted, (ip, Instant::now() + Duration::from_secs(120)));
+    shared.names.lock().insert(wanted, (ip, Instant::now() + Duration::from_secs(600)));
     Ok(ip)
 }
 
@@ -423,6 +430,77 @@ mod tests {
         let dead = start(parse(&text).unwrap()).await;
         assert!(dead.is_err() && began.elapsed() < Duration::from_secs(30), "took {:?}", began.elapsed());
         assert!(dead.err().unwrap().to_string().contains("did not answer"));
+    }
+
+    /// Speed through a tunnel to a WireGuard server that is already running. The config file
+    /// and the addresses to fetch come from the environment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn bench_tunnel_speed() {
+        let Ok(conf) = std::env::var("RELAYINBOX_BENCH_CONF") else { return eprintln!("RELAYINBOX_BENCH_CONF not set, skipping") };
+        let base = std::env::var("RELAYINBOX_BENCH_BASE").expect("RELAYINBOX_BENCH_BASE");
+        let began = Instant::now();
+        let tunnel = start(parse(&std::fs::read_to_string(conf).unwrap()).unwrap()).await.expect("tunnel comes up");
+        eprintln!("bench: connected in {:?}", began.elapsed());
+        let proxy = format!("socks5h://127.0.0.1:{}", tunnel.port);
+        let client = crate::mail::remote_images::client(&proxy).unwrap();
+        let shared = client.clone();
+        let get = move |path: &'static str| {
+            let client = shared.clone();
+            let url = format!("{base}/{}", path.trim_start_matches('!'));
+            // A leading "!" asks for a connection of its own instead of a reused one.
+            let fresh = path.starts_with('!');
+            tokio::task::spawn_blocking(move || {
+                let began = Instant::now();
+                let mut request = client.get(url);
+                if fresh {
+                    request = request.header("Connection", "close");
+                }
+                let n = match request.send().and_then(|r| r.bytes()) {
+                    Ok(b) => b.len(),
+                    Err(e) => {
+                        eprintln!("bench: request failed after {:?}: {e:?}", began.elapsed());
+                        0
+                    }
+                };
+                (n, began.elapsed())
+            })
+        };
+        let (n, took) = get("small").await.unwrap();
+        eprintln!("bench: first small request ({n} bytes) {took:?}");
+        let (n, took) = get("small").await.unwrap();
+        eprintln!("bench: second small request ({n} bytes) {took:?}");
+        let (n, took) = get("big").await.unwrap();
+        eprintln!("bench: one large file, {n} bytes in {took:?} = {:.2} MB/s", n as f64 / 1e6 / took.as_secs_f64());
+        let began = Instant::now();
+        let all = futures_join(vec![get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic"), get("pic")]).await;
+        let total: usize = all.iter().map(|(n, _)| n).sum();
+        let slowest = all.iter().map(|(_, t)| *t).max().unwrap();
+        eprintln!("bench: 12 pictures at once, {total} bytes, all in {:?} (slowest {slowest:?}) = {:.2} MB/s", began.elapsed(), total as f64 / 1e6 / began.elapsed().as_secs_f64());
+        // Many rounds of connections opened together: none may be turned away.
+        let began = Instant::now();
+        let mut lost = 0;
+        for _ in 0..25 {
+            let all = futures_join((0..12).map(|_| get("!small")).collect()).await;
+            lost += all.iter().filter(|(n, _)| *n == 0).count();
+        }
+        eprintln!("bench: 300 new connections in rounds of 12: {lost} failed, {:?}", began.elapsed());
+        assert_eq!(lost, 0);
+        drop(get);
+        // Hang up properly, so the test server is not left holding half-open connections
+        // that would trip up the next run.
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tunnel.stop();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    async fn futures_join<T: Send + 'static>(tasks: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.unwrap());
+        }
+        out
     }
 
     #[test]

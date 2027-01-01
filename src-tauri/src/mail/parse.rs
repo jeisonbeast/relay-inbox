@@ -180,7 +180,18 @@ fn part_name(part: &MessagePart, index: usize) -> String {
     match part.attachment_name() {
         Some(n) if !n.trim().is_empty() => n.trim().to_string(),
         _ if part.is_message() => format!("message-{}.eml", index + 1),
-        _ => format!("attachment-{}", index + 1),
+        // A part without a name still gets one that says what it is and opens in the right app.
+        _ => match part_mime(part).as_str() {
+            "text/calendar" | "application/ics" => "invitation.ics".to_string(),
+            "application/pdf" => format!("attachment-{}.pdf", index + 1),
+            "image/png" => format!("image-{}.png", index + 1),
+            "image/jpeg" => format!("image-{}.jpg", index + 1),
+            "image/gif" => format!("image-{}.gif", index + 1),
+            "text/plain" => format!("attachment-{}.txt", index + 1),
+            "text/html" => format!("attachment-{}.html", index + 1),
+            "text/vcard" | "text/x-vcard" => format!("contact-{}.vcf", index + 1),
+            _ => format!("attachment-{}", index + 1),
+        },
     }
 }
 
@@ -280,6 +291,15 @@ mod tests {
     use super::*;
 
     const SAMPLE: &[u8] = b"From: =?UTF-8?Q?Ana_Mar=C3=ADa?= <ana@example.com>\r\nTo: me@example.com\r\nSubject: Hello   there\r\nMessage-ID: <abc@example.com>\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nList-Unsubscribe: <https://example.com/u/1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain body here\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Rich <b>body</b> <a href=\"https://example.com/x?utm_source=a\">link</a><img src=\"https://t.example.com/o.gif?u=1\" width=1 height=1></p>\r\n--b--\r\n";
+
+    #[test]
+    fn a_part_without_a_name_is_named_for_what_it_is() {
+        let raw = b"Subject: Invite\r\nFrom: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\nContent-Disposition: attachment\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\n%PDF\r\n--b--\r\n";
+        let d = detail(raw, "INBOX", 1, Options { load_images: false, clean_links: true }).unwrap();
+        let names: Vec<&str> = d.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"invitation.ics"), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with(".pdf")), "{names:?}");
+    }
 
     #[test]
     fn full_message() {

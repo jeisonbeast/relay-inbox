@@ -61,14 +61,16 @@ impl TcpStream {
                 continue;
             };
 
-            let socket = IO::new(
-                interface.clone(),
-                Socket::new(
-                    SocketBuffer::new(vec![0; interface.options().tcp.recv_buffer_size]),
-                    SocketBuffer::new(vec![0; interface.options().tcp.send_buffer_size]),
-                ),
-                Some(allocation),
+            // Relay Inbox change: these connections relay someone else's stream, so nothing is
+            // gained by holding small pieces back (Nagle) or by delaying acknowledgements;
+            // both only add waiting on every request.
+            let mut smol = Socket::new(
+                SocketBuffer::new(vec![0; interface.options().tcp.recv_buffer_size]),
+                SocketBuffer::new(vec![0; interface.options().tcp.send_buffer_size]),
             );
+            smol.set_nagle_enabled(false);
+            smol.set_ack_delay(None);
+            let socket = IO::new(interface.clone(), smol, Some(allocation));
 
             if socket
                 .interface()
@@ -79,18 +81,15 @@ impl TcpStream {
                 continue;
             }
 
-            let ready = async {
-                loop {
-                    let ready = socket.ready(Interest::WRITABLE).await?;
-                    if ready & Ready::WRITABLE == Ready::WRITABLE {
-                        break Ok(());
-                    }
-                    // Relay Inbox change: while the connection is still being set up the socket
-                    // can report "ready" without being writable. Step aside for a moment
-                    // instead of spinning, so the task that moves packets gets to run.
-                    time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            };
+            // Relay Inbox change: wait for the handshake itself. The original asked "is it
+            // writable or closed for writing?", which is already true while the connection is
+            // still being set up, so it spun (and, with our first fix, slept) instead of
+            // being woken the moment the server answered.
+            let ready = socket.io(Interest::WRITABLE, |s| match s.state() {
+                smoltcp::socket::tcp::State::SynSent | smoltcp::socket::tcp::State::SynReceived => Poll::Pending,
+                _ if s.may_send() => Poll::Ready(Ok(())),
+                _ => Poll::Ready(Err(Error::from(ErrorKind::ConnectionRefused))),
+            });
             let timeout = time::timeout(interface.options().tcp.connect_timeout, ready).await;
 
             match timeout {
@@ -754,5 +753,9 @@ impl Evented for Socket<'static> {
 
     fn register_write_waker(&mut self, waker: &Waker) {
         self.register_send_waker(waker)
+    }
+
+    fn dropped(&mut self) {
+        self.abort();
     }
 }

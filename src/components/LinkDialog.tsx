@@ -14,6 +14,7 @@ export function LinkDialog() {
   const toast = useMail((s) => s.toast);
   const [resolving, setResolving] = useState(false);
   const [dontAsk, setDontAsk] = useState(false);
+  const viaVpn = useMail((st) => !!st.vpn?.connected);
   if (!report) return null;
 
   const close = () => setReport(null);
@@ -66,10 +67,10 @@ export function LinkDialog() {
           <button type="button" className="btn ghost" onClick={() => void copy()}><Copy size={14} />Copy link</button>
           <div className="spacer" />
           <button type="button" className="btn" onClick={close}>Cancel</button>
-          {canProxy && !proxyFirst && <button type="button" className="btn" onClick={() => void open("proxy")}><ShieldEllipsis size={14} />Open through proxy</button>}
+          {canProxy && !proxyFirst && <button type="button" className="btn" onClick={() => void open("proxy")}><ShieldEllipsis size={14} />{viaVpn ? "Open through VPN" : "Open through proxy"}</button>}
           {proxyFirst && <button type="button" className="btn" onClick={() => void open("browser")}><ExternalLink size={14} />Open in browser</button>}
           {proxyFirst
-            ? <button type="button" className="btn primary" onClick={() => void open("proxy")} data-autofocus><ShieldEllipsis size={14} />Open through proxy</button>
+            ? <button type="button" className="btn primary" onClick={() => void open("proxy")} data-autofocus><ShieldEllipsis size={14} />{viaVpn ? "Open through VPN" : "Open through proxy"}</button>
             : <button type="button" className="btn primary" onClick={() => void open("browser")} data-autofocus><ExternalLink size={14} />Open in browser</button>}
         </>
       }

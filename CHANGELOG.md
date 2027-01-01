@@ -3,6 +3,34 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.6.0 — 2027-01-01
+
+The VPN release: pictures and links through the built-in VPN were slow because of faults in the tunnel itself, not your connection. They are fixed, and the whole app was gone through again.
+
+### Fixed: the built-in VPN
+- **Only one connection at a time really worked.** Opening a second connection through the tunnel silently cut off the one before it, which then hung until it timed out. A message with a dozen pictures asks for them together, so most of them stalled and many never arrived. Every connection now runs side by side.
+- **Each packet waited for a timer.** The tunnel handled one packet, then waited for the next millisecond tick before the next one. Packets are now handled as they arrive and in batches.
+- **Every step of a secure connection waited up to 40 ms** on the short hop between the app and its own tunnel. That wait is gone.
+- A connection now and then failed at once for no reason when the local port it picked was taken.
+
+### Faster
+- **Pictures appear the moment they arrive**, swapped into the open message in place. The message is no longer reloaded for each batch, so nothing flickers or jumps while it fills in.
+- Connections to a sender's picture host are kept and reused for the next picture and the next message, and HTTP/2 is used where the host offers it.
+- Sixteen pictures are fetched at once, and name lookups through the VPN are remembered for ten minutes.
+
+Measured against a test VPN server on this project's test rig, before and after: twelve pictures requested together went from one arriving and eleven timing out after six seconds, to all twelve in 0.02 s, or 0.55 s with 80 ms of round-trip delay added to imitate a distant server. A 3 MB download through the tunnel went from 1.7 MB/s to about 200 MB/s on the local rig. A sixteen-picture newsletter opened in the app through the delayed tunnel had all its pictures in about two seconds.
+
+### Fixed: everywhere else
+- **Writing a message with the keyboard.** Pressing C and typing straight away could lose the first letters because the address field did not have the focus yet. Tab in the address field now finishes the address and moves on to the subject; it used to stay put, so a subject typed next became a second "address".
+- **Notices no longer cover the Send button.** "Archived", "Message sent" and the like appeared on top of the toolbar of a message being written.
+- **Folder and label menus work from the keyboard**: type a few letters and press Enter, or use the arrow keys. Folders are listed in the same order as the sidebar, and the button's tooltip no longer sits on top of the search box.
+- Replying to a message that has no date of its own no longer quotes it as "On , Sender wrote:".
+- An attachment without a file name is named for what it is ("invitation.ics", "attachment-2.pdf") instead of "attachment-1", so it opens in the right app.
+- The link check and the pictures notice say "VPN" when the VPN is what is in use, instead of "proxy".
+
+### Good to know
+- Through a VPN, each new host still costs a few round trips before its first picture (name lookup, connection, secure handshake). With a nearby server that is a fraction of a second; a far-away server multiplies it. Choosing a VPN server close to you is the one thing that still makes a visible difference.
+
 ## 0.5.4 — 2027-01-01
 
 ### Fixed

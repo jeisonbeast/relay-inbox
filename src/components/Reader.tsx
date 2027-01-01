@@ -321,7 +321,7 @@ function PrintSheet({ detail }: { detail: MessageDetail }) {
           <tr><th>From</th><td>{detail.from.name ? `${detail.from.name} <${detail.from.email}>` : detail.from.email}</td></tr>
           {detail.to.length > 0 && <tr><th>To</th><td>{detail.to.map((c) => (c.name ? `${c.name} <${c.email}>` : c.email)).join(", ")}</td></tr>}
           {detail.cc.length > 0 && <tr><th>Cc</th><td>{detail.cc.map((c) => (c.name ? `${c.name} <${c.email}>` : c.email)).join(", ")}</td></tr>}
-          <tr><th>Date</th><td>{fullDate(detail.date)}</td></tr>
+          {detail.date > 0 && <tr><th>Date</th><td>{fullDate(detail.date)}</td></tr>}
           {detail.attachments.length > 0 && <tr><th>Attached</th><td>{detail.attachments.map((a) => a.name).join(", ")}</td></tr>}
         </tbody>
       </table>
@@ -433,7 +433,8 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
       await text;
       // Each answer carries the pictures that have arrived so far. Keep asking while some are
       // still on their way, so the message fills in picture by picture.
-      for (let round = 0; live && round < 40; round++) {
+      const began = Date.now();
+      for (let round = 0; live && Date.now() - began < 90_000; round++) {
         const d = await api.message(row.account, row.folder, row.uid, true, clean, proxy || null, retry && round === 0);
         show(d);
         if (!d.imagesPending) {
@@ -556,7 +557,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
           </button>
         </div>
         <time className="letter-date">{fullDate(row.date)}</time>
-        <Menu align="right" trigger={(open, toggle) => <IconButton label="Message options" active={open} onClick={toggle}><MoreHorizontal size={16} /></IconButton>} items={menu} />
+        <Menu align="right" trigger={(open, toggle) => <IconButton label="Message options" active={open} quiet={open} onClick={toggle}><MoreHorizontal size={16} /></IconButton>} items={menu} />
       </header>
 
       {showPeople && detail && (
@@ -602,7 +603,7 @@ function Letter({ row, focus, alone, expanded, onToggle }: LetterProps) {
             <div className="notice">
               <ImageOff size={15} />
               <span>Remote images are hidden to protect your privacy.</span>
-              <button type="button" onClick={() => setImages(true)}>{proxy ? "Show images through the proxy" : "Show images"}</button>
+              <button type="button" onClick={() => setImages(true)}>{proxy ? (s.vpn?.connected ? "Show images through the VPN" : "Show images through the proxy") : "Show images"}</button>
               {!trusted && sender && (
                 <button
                   type="button"
@@ -712,8 +713,13 @@ export function Reader({ standalone = false }: { standalone?: boolean }) {
   const isDraft = here?.kind === "drafts";
   const detail = s.detail && s.detail.uid === last.uid && s.detail.folder === last.folder ? s.detail : null;
   const flagged = acts.some((r) => r.flagged);
-  const moveTargets = folders.filter((f) => f.path !== acts[0].folder && !["label", "starred", "all", "drafts", "sent", "other"].includes(f.kind));
-  const labels = folders.filter((f) => f.kind === "label");
+  // The same order as the sidebar: the built-in folders first, then your own by name.
+  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+  const rank = (f: { kind: string }) => ["inbox", "archive", "spam", "trash"].indexOf(f.kind) + 1 || 9;
+  const moveTargets = folders
+    .filter((f) => f.path !== acts[0].folder && !["label", "starred", "all", "drafts", "sent", "other"].includes(f.kind))
+    .sort((a, b) => rank(a) - rank(b) || byName(a, b));
+  const labels = folders.filter((f) => f.kind === "label").sort(byName);
   const threadLabels = [...new Set(thread.flatMap((r) => r.labels))];
   const subject = thread[0].subject || last.subject || "(no subject)";
 
@@ -736,13 +742,13 @@ export function Reader({ standalone = false }: { standalone?: boolean }) {
         {!isDraft && here?.name !== "Snoozed" && <SnoozeButton rows={acts} />}
         <Menu
           searchable={moveTargets.length > 8}
-          trigger={(open, toggle) => <IconButton label="Move to" active={open} onClick={toggle}><FolderInput size={17} /></IconButton>}
+          trigger={(open, toggle) => <IconButton label="Move to" active={open} quiet={open} onClick={toggle}><FolderInput size={17} /></IconButton>}
           items={moveTargets.map((f) => ({ label: f.name, onSelect: () => void s.moveRows(acts, { path: f.path, name: f.name }, `Moved to ${f.name}`) }))}
           empty="No other folders"
         />
         <Menu
           searchable={labels.length > 8}
-          trigger={(open, toggle) => <IconButton label="Label" active={open} onClick={toggle}><Tag size={17} /></IconButton>}
+          trigger={(open, toggle) => <IconButton label="Label" active={open} quiet={open} onClick={toggle}><Tag size={17} /></IconButton>}
           items={labels.map((f) => ({
             label: f.name,
             icon: threadLabels.includes(f.name) ? <span className="menu-check">✓</span> : <span />,
@@ -759,7 +765,7 @@ export function Reader({ standalone = false }: { standalone?: boolean }) {
         </IconButton>
         <Menu
           align="right"
-          trigger={(open, toggle) => <IconButton label="More" active={open} onClick={toggle}><MoreHorizontal size={17} /></IconButton>}
+          trigger={(open, toggle) => <IconButton label="More" active={open} quiet={open} onClick={toggle}><MoreHorizontal size={17} /></IconButton>}
           items={[
             { label: "Mark as unread", icon: <Mail size={14} />, hint: "U", onSelect: () => { void s.setFlag(acts, "seen", false); if (!standalone) s.closeMessage(); } },
             { label: here?.kind === "spam" ? "Not spam" : "Mark as spam", icon: <CircleAlert size={14} />, onSelect: () => void s.spam(acts) },

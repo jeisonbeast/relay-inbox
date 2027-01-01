@@ -29,9 +29,11 @@ interface IconButtonProps {
   active?: boolean;
   disabled?: boolean;
   hint?: string;
+  /** No tooltip for now. */
+  quiet?: boolean;
 }
 
-export function IconButton({ label, onClick, children, active, disabled, hint }: IconButtonProps) {
+export function IconButton({ label, onClick, children, active, disabled, hint, quiet }: IconButtonProps) {
   return (
     <button
       type="button"
@@ -39,7 +41,8 @@ export function IconButton({ label, onClick, children, active, disabled, hint }:
       onClick={onClick}
       disabled={disabled}
       aria-label={label}
-      data-tip={hint ? `${label} (${hint})` : label}
+      // While its menu is open the label would only sit on top of it.
+      data-tip={quiet ? undefined : hint ? `${label} (${hint})` : label}
     >
       {children}
     </button>
@@ -117,8 +120,11 @@ export function Menu({ trigger, items, align = "left", searchable, empty }: Menu
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [up, setUp] = useState(false);
+  // The item the keyboard is on. -1 until an arrow key or the filter puts it somewhere.
+  const [cursor, setCursor] = useState(-1);
   const wrap = useRef<HTMLSpanElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const keys = useRef<(e: KeyboardEvent) => void>(() => {});
 
   useEffect(() => {
     if (!open) return;
@@ -129,6 +135,8 @@ export function Menu({ trigger, items, align = "left", searchable, empty }: Menu
       if (e.key === "Escape") {
         e.stopPropagation();
         setOpen(false);
+      } else {
+        keys.current(e);
       }
     };
     document.addEventListener("mousedown", away);
@@ -147,18 +155,41 @@ export function Menu({ trigger, items, align = "left", searchable, empty }: Menu
 
   const shown = filter ? items.filter((i) => i.label.toLowerCase().includes(filter.toLowerCase())) : items;
 
+  // Arrow keys walk the list and Enter picks: with the filter, typing a few letters and
+  // pressing Enter is the quick way to a folder.
+  keys.current = (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!shown.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setCursor((c) => (e.key === "ArrowDown" ? (c + 1) % shown.length : (c <= 0 ? shown.length : c) - 1));
+    } else if (e.key === "Enter") {
+      const item = shown[cursor >= 0 ? cursor : filter && shown.length ? 0 : -1];
+      if (!item) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      item.onSelect();
+    }
+  };
+
+  useEffect(() => {
+    if (cursor >= 0) list.current?.querySelector(".menu-item.is-on")?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
+
   return (
     <span className="menu-wrap" ref={wrap}>
       {trigger(open, (e) => {
         e.stopPropagation();
         setFilter("");
+        setCursor(-1);
         setUp(false);
         setOpen((o) => !o);
       })}
       {open && (
         <div className={`menu menu-${align}${up ? " menu-up" : ""}`} role="menu" ref={list}>
           {searchable && (
-            <input className="menu-filter" placeholder="Filter" value={filter} onChange={(e) => setFilter(e.target.value)} autoFocus />
+            <input className="menu-filter" placeholder="Filter" value={filter} onChange={(e) => { setFilter(e.target.value); setCursor(e.target.value ? 0 : -1); }} autoFocus />
           )}
           <div className="menu-scroll">
             {shown.map((item, i) => (
@@ -167,7 +198,7 @@ export function Menu({ trigger, items, align = "left", searchable, empty }: Menu
                 <button
                   type="button"
                   role="menuitem"
-                  className={`menu-item${item.danger ? " is-danger" : ""}`}
+                  className={`menu-item${item.danger ? " is-danger" : ""}${i === cursor ? " is-on" : ""}`}
                   onClick={() => {
                     setOpen(false);
                     item.onSelect();

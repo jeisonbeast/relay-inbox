@@ -48,6 +48,21 @@ function Recipients({ label, accountId, value, onChange, autoFocus, trailing }: 
     };
   }, [text, accountId, value]);
 
+  // Opening the window with the keyboard can leave the focus where it was (the list or the
+  // open message) a beat longer than the field takes to appear; ask again once it has settled,
+  // so typing straight away lands in the field.
+  useEffect(() => {
+    if (!autoFocus) return;
+    input.current?.focus();
+    const timer = window.setTimeout(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body || !active.closest(".composer")) input.current?.focus();
+    }, 60);
+    return () => window.clearTimeout(timer);
+    // Only when the field first appears.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const add = (raw: string) => {
     const parts = raw.split(/[,;\n]+/).map((p) => p.trim()).filter(Boolean);
     if (!parts.length) return;
@@ -62,11 +77,14 @@ function Recipients({ label, accountId, value, onChange, autoFocus, trailing }: 
       e.preventDefault();
       setCursor((c) => (c + (e.key === "ArrowDown" ? 1 : hits.length - 1)) % hits.length);
     } else if (e.key === "Enter" || e.key === "Tab" || e.key === "," || e.key === ";") {
+      // Tab finishes the address and moves on to the next field, as in any form. The other
+      // keys finish it and stay, ready for another address.
+      const stay = e.key !== "Tab";
       if (hits.length && e.key !== "," && e.key !== ";") {
-        e.preventDefault();
+        if (stay) e.preventDefault();
         add(formatAddress(hits[cursor]));
       } else if (text.trim()) {
-        e.preventDefault();
+        if (stay) e.preventDefault();
         add(text);
       }
     } else if (e.key === "Backspace" && !text && value.length) {
@@ -451,7 +469,7 @@ export function Composer({ draft, windowed = false }: Props) {
         value={to}
         onChange={(v) => { setTo(v); touch(); }}
         autoFocus={!draft.to.length}
-        trailing={!showCc && <button type="button" className="cc-toggle" onClick={(e) => { e.stopPropagation(); setShowCc(true); }}>Cc Bcc</button>}
+        trailing={!showCc && <button type="button" className="cc-toggle" tabIndex={-1} onClick={(e) => { e.stopPropagation(); setShowCc(true); }}>Cc Bcc</button>}
       />
       {showCc && <Recipients label="Cc" accountId={draft.accountId} value={cc} onChange={(v) => { setCc(v); touch(); }} />}
       {showCc && <Recipients label="Bcc" accountId={draft.accountId} value={bcc} onChange={(v) => { setBcc(v); touch(); }} />}
@@ -543,7 +561,7 @@ export function Composer({ draft, windowed = false }: Props) {
         <div className="spacer" />
         <Menu
           align="right"
-          trigger={(open, toggle) => <IconButton label="Templates" active={open} onClick={toggle}><FileStack size={16} /></IconButton>}
+          trigger={(open, toggle) => <IconButton label="Templates" active={open} quiet={open} onClick={toggle}><FileStack size={16} /></IconButton>}
           items={[
             ...templates.map((t) => ({ label: t.name, onSelect: () => applyTemplate(t.id) })),
             { label: "Save this message as a template", divider: templates.length > 0, onSelect: () => setPrompt({ kind: "template", value: subject.trim() }) },

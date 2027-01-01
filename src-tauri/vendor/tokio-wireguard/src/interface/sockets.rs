@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
+use parking_lot::{ArcMutexGuard, RawMutex};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::{tcp, udp, Socket},
@@ -61,17 +61,20 @@ impl<T> SocketsInner<T> {
     }
 
     fn register(&mut self, socket: crate::Shared<T>) {
-        let slot = self.sockets.iter_mut().enumerate().find_map(|(i, s)| {
-            match Arc::get_mut(s).map(Mutex::get_mut) {
-                Some(..) => None,
-                None => Some(i),
-            }
-        });
-
-        if let Some(slot) = slot.and_then(|s| self.sockets.get_mut(s)) {
-            *slot = socket;
-        } else {
-            self.sockets.push(socket);
+        // Relay Inbox change: the original picked a slot whose socket was still in use and
+        // overwrote it, so opening a connection silently cut off an earlier one (it was never
+        // polled again and hung until it timed out), while slots of finished sockets were
+        // never reused. A slot is free when nothing else holds it and its socket is gone.
+        if self.sockets.iter().any(|s| Arc::ptr_eq(s, &socket)) {
+            return;
+        }
+        let free = self
+            .sockets
+            .iter_mut()
+            .position(|s| Arc::get_mut(s).map(|m| m.get_mut().is_none()).unwrap_or(false));
+        match free {
+            Some(slot) => self.sockets[slot] = socket,
+            None => self.sockets.push(socket),
         }
     }
 }

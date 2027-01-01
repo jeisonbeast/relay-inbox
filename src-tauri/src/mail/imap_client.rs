@@ -755,7 +755,8 @@ mod live {
         assert!(inbox.total >= 1 && inbox.unread >= 1, "folder counts should be real numbers, got {} / {}", inbox.total, inbox.unread);
 
         let outcome = sync_folder(&mut sess, &store, "test", "INBOX", 50).expect("second sync");
-        let row = store.list("test", "INBOX", 50).unwrap().into_iter().find(|m| m.subject == subject).expect("appended message is listed");
+        // The test message carries an old date, so in a busy mailbox it is not among the newest.
+        let row = store.list("test", "INBOX", 5000).unwrap().into_iter().find(|m| m.subject == subject).expect("appended message is listed");
         assert_eq!(row.from.name, "Jos\u{e9}");
         assert!(row.preview.contains("Hello from the self-test"), "preview was {:?}", row.preview);
         assert!(!row.seen);
@@ -791,12 +792,12 @@ mod live {
         // Labels: on Bridge a copy into Labels/X applies the label. Any server can copy.
         sess.append("INBOX", raw.as_bytes()).finish().expect("append again");
         sync_folder(&mut sess, &store, "test", "INBOX", 50).unwrap();
-        let again = store.list("test", "INBOX", 50).unwrap().into_iter().find(|m| m.subject == subject).expect("second copy listed");
+        let again = store.list("test", "INBOX", 5000).unwrap().into_iter().find(|m| m.subject == subject).expect("second copy listed");
         assert_eq!(again.thread_id, format!("{stamp}@selftest"));
         if let Some(label) = folders.iter().find(|f| f.kind == "label").map(|f| f.path.clone()) {
             copy_messages(&mut sess, "INBOX", &[again.uid], &label).expect("apply label");
             sync_folder(&mut sess, &store, "test", &label, 50).unwrap();
-            let labelled = store.list("test", "INBOX", 50).unwrap().into_iter().find(|m| m.uid == again.uid).unwrap();
+            let labelled = store.list("test", "INBOX", 5000).unwrap().into_iter().find(|m| m.uid == again.uid).unwrap();
             assert_eq!(labelled.labels.len(), 1, "label chip should show: {:?}", labelled.labels);
             let in_label = uids_by_message_id(&mut sess, &label, &again.message_id).expect("find in label");
             assert_eq!(in_label.len(), 1);

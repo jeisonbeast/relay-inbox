@@ -109,7 +109,7 @@ export async function openPrivately(url: string, proxy: string) {
   const win = new WebviewWindow(label, {
     url,
     dataDirectory: `private-${tag.toString(36)}`,
-    title: `${host} (private, through the proxy)`,
+    title: `${host} (private window)`,
     width: 1180,
     height: 820,
     minWidth: 480,

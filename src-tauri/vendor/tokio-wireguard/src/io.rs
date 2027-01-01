@@ -209,6 +209,13 @@ impl<E: Evented> DerefMut for IO<E> {
 
 impl<E: Evented> Drop for IO<E> {
     fn drop(&mut self) {
+        // Relay Inbox change: end the connection now and tell the packet loop, so the other
+        // side hears about it at once. The original left that to the loop's next scheduled
+        // round, which can be most of a second away.
+        if let Some(evented) = self.evented.lock().as_mut() {
+            evented.dropped();
+        }
+        self.interface.wake();
         if let Some(allocation) = self.allocation.take() {
             self.interface.deallocate(allocation);
         }
@@ -220,6 +227,8 @@ pub trait Evented {
 
     fn register_read_waker(&mut self, waker: &Waker);
     fn register_write_waker(&mut self, waker: &Waker);
+    /// Relay Inbox change: the owner is gone; finish up.
+    fn dropped(&mut self) {}
 }
 
 fn satisfies(readiness: Ready, interest: Interest) -> bool {

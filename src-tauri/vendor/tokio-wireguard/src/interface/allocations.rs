@@ -4,7 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
 };
@@ -15,6 +15,8 @@ use rand::Rng;
 pub struct Allocations {
     pub address: crate::config::Address,
     list: Arc<[Port]>,
+    /// Relay Inbox change: where the next automatic port is taken from. See `acquire`.
+    next: Arc<AtomicU32>,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +43,12 @@ impl Allocations {
             list: iter::repeat_with(Port::new)
                 .take(u16::MAX as usize)
                 .collect(),
+            next: Arc::new(AtomicU32::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() >> 8)
+                    .unwrap_or(0),
+            )),
         }
     }
 
@@ -56,16 +64,27 @@ impl Allocations {
 
         match address.port() {
             0 => {
-                let start = rng.gen_range(Self::EPHEMERAL_RANGE);
+                // Relay Inbox change: hand ports out in order, starting somewhere random,
+                // instead of picking each one at random. A random pick soon lands on a port
+                // that a just-closed connection to the same server used, which that server
+                // may still remember; the new connection then waits for a resend.
+                let span = (Self::EPHEMERAL_RANGE.end - Self::EPHEMERAL_RANGE.start) as u32;
+                let start = Self::EPHEMERAL_RANGE.start + (self.next.fetch_add(1, Ordering::Relaxed) % span) as u16;
                 let mut port = start;
+                // Relay Inbox change: the original gave up at once when the first port it
+                // tried was taken (its "back at the start" test was true on the first try),
+                // so a connection now and then failed for no reason. Try the next ports.
                 loop {
-                    match self.acquire((ip, port), proto, rng) {
-                        Some(port) => break Some(port),
-                        None if port == start => break None,
-                        None if port == Self::EPHEMERAL_RANGE.end => {
-                            port = Self::EPHEMERAL_RANGE.start
-                        }
-                        None => port += 1,
+                    if let Some(found) = self.acquire((ip, port), proto, rng) {
+                        break Some(found);
+                    }
+                    port = if port + 1 >= Self::EPHEMERAL_RANGE.end {
+                        Self::EPHEMERAL_RANGE.start
+                    } else {
+                        port + 1
+                    };
+                    if port == start {
+                        break None;
                     }
                 }
             }
