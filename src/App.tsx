@@ -41,32 +41,27 @@ async function checkMail(only?: string) {
   const targets = s.accounts.filter((a) => !only || a.id === only);
   const onScreen = (id: string) => s.folderPath === ALL_INBOXES || (id === s.accountId && s.folderPath === "INBOX");
   const blocked = new Set(s.settings.blockedSenders);
-
-  // One sync covers every inbox that is on screen; the store drops blocked senders itself.
-  let screenFresh: Row[] = [];
-  if (targets.some((a) => onScreen(a.id))) screenFresh = await s.sync();
-  else if (!only) void s.sync();
+  let shown = false;
 
   for (const account of targets) {
     try {
-      let fresh: Row[];
-      if (onScreen(account.id)) {
-        fresh = screenFresh.filter((r) => r.account === account.id);
-      } else {
-        const res = await api.sync(account.id, "INBOX", 100);
-        void api.prefetchBodies(account.id, "INBOX", 60).catch(() => undefined);
-        fresh = res.messages.filter((m) => res.newUids.includes(m.uid));
-        const unwanted = fresh.filter((m) => blocked.has(m.from.email.toLowerCase()));
-        const spam = folderByKind(s.foldersBy[account.id], "spam");
-        if (unwanted.length && spam) await api.move(account.id, "INBOX", unwanted.map((m) => m.uid), spam.path).catch(() => {});
-      }
+      // A short look at the newest mail only: quick, so a new message is on screen and
+      // announced at once. The full sync of the folder follows behind.
+      const res = await api.sync(account.id, "INBOX", 60);
+      let fresh = res.messages.filter((m) => res.newUids.includes(m.uid));
+      const unwanted = fresh.filter((m) => blocked.has(m.from.email.toLowerCase()));
+      const spam = folderByKind(s.foldersBy[account.id], "spam");
+      if (unwanted.length && spam) await api.move(account.id, "INBOX", unwanted.map((m) => m.uid), spam.path).catch(() => {});
       fresh = fresh.filter((m) => !blocked.has(m.from.email.toLowerCase()));
       // Rules first, so mail a rule files away is neither announced nor answered twice.
       const filed = await applyRules(account, fresh);
-      if (filed.length) {
-        fresh = fresh.filter((m) => !filed.includes(m));
-        if (onScreen(account.id)) void s.sync();
+      if (filed.length) fresh = fresh.filter((m) => !filed.includes(m));
+      if (onScreen(account.id)) {
+        shown = true;
+        if (res.newUids.length) await s.showCached();
       }
+      // The words of the new mail are fetched straight away, so opening it does not wait.
+      if (fresh.length) void api.prefetchBodies(account.id, "INBOX", 60).catch(() => undefined);
       void sendAutoReplies(account, fresh);
       void s.refreshFolders(account.id);
       // No need to announce mail the person is already looking at.
@@ -77,6 +72,8 @@ async function checkMail(only?: string) {
       // Bridge is probably closed; the list shows that state already.
     }
   }
+  // Then everything else about the folder on screen: read marks, what was moved elsewhere.
+  if (shown || !only) void s.sync();
 }
 
 function useShortcuts(enabled: boolean) {
@@ -273,9 +270,22 @@ function MainWindow() {
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
       const subs = await Promise.all([
         listen<string>("mail-changed", (e) => {
-          // Bridge reports changes in bursts; wait for it to settle before syncing.
-          window.clearTimeout(timers.get(e.payload));
-          timers.set(e.payload, window.setTimeout(() => void checkMail(e.payload), 1200));
+          // Act on the first sign at once. The server reports a change in bursts, so whatever
+          // follows within a moment is gathered into one more look afterwards.
+          const id = e.payload;
+          if (!timers.has(id)) {
+            void checkMail(id);
+            timers.set(id, window.setTimeout(() => timers.delete(id), 1200));
+          } else {
+            window.clearTimeout(timers.get(id));
+            timers.set(
+              id,
+              window.setTimeout(() => {
+                timers.delete(id);
+                void checkMail(id);
+              }, 1200),
+            );
+          }
         }),
         listen("tray-compose", () => {
           const s = useMail.getState();

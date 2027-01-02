@@ -771,18 +771,39 @@ pub async fn delete_messages(state: St<'_>, account: String, folder: String, uid
     blocking(move || run_or_queue(&s, &account, Pending::Delete { folder, uids })).await
 }
 
+/// How far emptying a folder has got.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Emptied {
+    deleted: u32,
+    left: u32,
+}
+
+/// Delete the next batch of a folder's messages for good and say how many are left. The
+/// window calls this until nothing is left, which lets it show progress and stop cleanly, and
+/// keeps each request to the server short: deleting thousands of messages in one go can take
+/// a server (Proton Mail Bridge above all) minutes, with nothing to show for it meanwhile.
+/// Runs on its own connection so reading mail carries on.
 #[tauri::command]
-pub async fn empty_folder(state: St<'_>, account: String, folder: String) -> Result<u32> {
+pub async fn empty_folder_step(state: St<'_>, account: String, folder: String, batch: u32) -> Result<Emptied> {
     let s = state.inner().clone();
-    blocking(move || {
-        let uids = s.with_session(&account, Lane::Ui, |sess| imapc::all_uids(sess, &folder))?;
-        if !uids.is_empty() {
-            s.with_session(&account, Lane::Ui, |sess| imapc::delete_messages(sess, &folder, &uids))?;
-        }
-        s.store.forget_folder(&account, &folder)?;
-        Ok(uids.len() as u32)
-    })
-    .await
+    blocking(move || empty_step(&s, &account, &folder, batch)).await
+}
+
+fn empty_step(s: &AppState, account: &str, folder: &str, batch: u32) -> Result<Emptied> {
+    let uids = s.with_session(account, Lane::Aux, |sess| imapc::all_uids(sess, folder))?;
+    let take = uids.len().min(batch.clamp(1, 500) as usize);
+    // Oldest first, so what is still listed at the top while this runs is what goes last.
+    let now = &uids[..take];
+    if !now.is_empty() {
+        s.with_session(account, Lane::Aux, |sess| imapc::delete_messages(sess, folder, now))?;
+        s.store.remove(account, folder, now)?;
+    }
+    let left = (uids.len() - take) as u32;
+    if left == 0 {
+        s.store.forget_folder(account, folder)?;
+    }
+    Ok(Emptied { deleted: take as u32, left })
 }
 
 // ---------- offline queue ----------
@@ -1777,6 +1798,50 @@ mod tests {
         let report = tauri::async_runtime::block_on(proxy_speed(proxy)).expect("the speed test runs");
         eprintln!("speed: first {} ms, round trip {} ms, {:.1} Mbit/s, seen as {}", report.first_ms, report.round_trip_ms, report.mbps, report.ip);
         assert!(report.mbps > 0.0 && !report.ip.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_emptying_a_folder_in_steps() {
+        let (Ok(user), Ok(_)) = (std::env::var("RELAYINBOX_TEST_USER"), std::env::var("RELAYINBOX_TEST_PASS")) else {
+            return eprintln!("RELAYINBOX_TEST_USER not set, skipping");
+        };
+        let s = AppState::new(crate::mail::store::Store::in_memory());
+        let account = Account {
+            id: "e".into(), name: "E".into(), display_name: "E".into(), username: user.clone(), host: "127.0.0.1".into(),
+            imap_port: 1143, smtp_port: 1025, security: "starttls".into(), addresses: vec![user], signature: String::new(), signatures: Default::default(),
+            provider: String::new(), smtp_host: String::new(), smtp_security: String::new(), avatar: String::new(),
+        };
+        s.store.save_account(&account).unwrap();
+        let before = s.with_session("e", Lane::Ui, |sess| imapc::all_uids(sess, "Trash")).unwrap().len();
+        s.with_session("e", Lane::Ui, |sess| {
+            for i in 0..230 {
+                let raw = format!("Subject: Rubbish {i}\r\nFrom: a@example.com\r\n\r\nx\r\n");
+                sess.append("Trash", raw.as_bytes()).finish()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.with_session("e", Lane::Background, |sess| imapc::sync_folder(sess, &s.store, "e", "Trash", 1000)).unwrap();
+        let total = before + 230;
+        let mut deleted = 0;
+        let mut rounds = 0;
+        let began = std::time::Instant::now();
+        loop {
+            let step = empty_step(&s, "e", "Trash", 100).unwrap();
+            deleted += step.deleted as usize;
+            rounds += 1;
+            assert_eq!(step.left as usize, total - deleted, "the count of what is left is right after every step");
+            if step.left == 0 {
+                break;
+            }
+            assert!(rounds < 50);
+        }
+        eprintln!("emptied {total} messages in {rounds} steps, {:?}", began.elapsed());
+        assert_eq!(deleted, total);
+        assert!(s.with_session("e", Lane::Ui, |sess| imapc::all_uids(sess, "Trash")).unwrap().is_empty(), "nothing is left on the server");
+        assert!(s.store.list("e", "Trash", 10).unwrap().is_empty(), "and nothing is left in the list");
+        assert_eq!(empty_step(&s, "e", "Trash", 100).unwrap().deleted, 0, "emptying an empty folder is fine");
     }
 
     #[test]

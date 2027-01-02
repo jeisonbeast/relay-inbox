@@ -99,6 +99,8 @@ interface State {
   removeLabel: (row: Row, label: string) => Promise<void>;
   markAllRead: () => Promise<void>;
   emptyFolder: () => Promise<void>;
+  /** Show the folder on screen as the local copy has it now, without asking the server. */
+  showCached: () => Promise<void>;
   blockSender: (email: string, row?: Row) => Promise<void>;
 
   setFilter: (f: Filter) => void;
@@ -128,6 +130,8 @@ interface State {
   refreshPending: () => Promise<void>;
 
   toast: (text: string, kind?: Toast["kind"], extra?: { action?: Toast["action"]; busy?: boolean; ttl?: number }) => number;
+  /** Change the words of a toast that is showing (progress). */
+  updateToast: (id: number, text: string) => void;
   dismissToast: (id: number) => void;
 }
 
@@ -455,6 +459,15 @@ export const useMail = create<State>((set, get) => {
       await get().sync();
     },
 
+    async showCached() {
+      const key = viewKey();
+      const cached = await loadCached();
+      if (viewKey() !== key) return;
+      set({ messages: cached });
+      reanchor();
+      warmTop();
+    },
+
     async sync() {
       const sources = viewSources();
       if (!sources.length) return [];
@@ -722,16 +735,37 @@ export const useMail = create<State>((set, get) => {
     },
 
     async emptyFolder() {
-      const { accountId: id, folderPath } = get();
+      const { accountId: id, folderPath, folders } = get();
       if (!id || folderPath === ALL_INBOXES) return;
+      const name = folders.find((f) => f.path === folderPath)?.name ?? "the folder";
+      const here = () => get().accountId === id && get().folderPath === folderPath;
+      // The list clears at once; the server is then emptied a batch at a time, with a running
+      // count, because deleting thousands of messages for good can take it minutes.
+      window.clearTimeout(fillTimer);
+      set({ messages: [], results: null, total: 0, openKey: null, thread: [], detail: null, selected: [] });
+      const note = get().toast(`Emptying ${name}...`, "info", { busy: true });
+      let deleted = 0;
       try {
-        const n = await api.emptyFolder(id, folderPath);
-        set({ messages: [], results: null, total: 0, openKey: null, thread: [], detail: null, selected: [] });
-        get().toast(n ? `${plural(n, "message")} deleted` : "Already empty", "ok");
-        void get().refreshFolders();
+        for (;;) {
+          const step = await api.emptyFolderStep(id, folderPath, 100);
+          deleted += step.deleted;
+          if (step.left === 0 || step.deleted === 0) {
+            if (step.left > 0) throw new Error(`The server kept ${plural(step.left, "message")} it was asked to delete.`);
+            break;
+          }
+          get().updateToast(note, `Emptying ${name}... ${deleted.toLocaleString()} of ${(deleted + step.left).toLocaleString()} deleted`);
+          // Mail that arrived or was listed again meanwhile should not reappear here.
+          if (here() && get().messages.length) set({ messages: [], total: 0 });
+        }
+        get().dismissToast(note);
+        get().toast(deleted ? `${plural(deleted, "message")} deleted for good` : `${name} was already empty`, "ok");
       } catch (e) {
-        fail(e);
+        get().dismissToast(note);
+        get().toast(`${name} could not be emptied${deleted ? ` completely (${plural(deleted, "message")} deleted)` : ""}: ${errorText(e)}`, "error");
       }
+      // Show what is really there now, whichever way it went.
+      if (here()) void get().sync();
+      void get().refreshFolders();
     },
 
     async blockSender(email, row) {
@@ -952,6 +986,10 @@ export const useMail = create<State>((set, get) => {
       const ttl = extra.ttl ?? (extra.busy ? 0 : kind === "error" ? 7000 : 3200);
       if (ttl) window.setTimeout(() => get().dismissToast(id), ttl);
       return id;
+    },
+
+    updateToast(id, text) {
+      set((s) => ({ toasts: s.toasts.map((t) => (t.id === id ? { ...t, text } : t)) }));
     },
 
     dismissToast(id) {

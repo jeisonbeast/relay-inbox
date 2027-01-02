@@ -586,9 +586,21 @@ pub fn fetch_headers(sess: &mut Session, folder: &str, uids: &[u32]) -> Result<V
 pub fn idle(sess: &mut Session, timeout: std::time::Duration) -> Result<bool> {
     use imap::extensions::idle::{stop_on_any, WaitOutcome};
     let outcome = sess.idle().timeout(timeout).keepalive(false).wait_while(stop_on_any)?;
-    let changed = matches!(outcome, WaitOutcome::MailboxChanged);
-    drain(sess);
+    // A change the server mentions just as a wait ends, or between two waits, used to be
+    // thrown away unseen, and the new message then sat unnoticed until the next timed check.
+    // Anything it said counts, and a quiet wait ends by asking outright.
+    let mut changed = matches!(outcome, WaitOutcome::MailboxChanged) | noticed(sess);
+    if !changed {
+        sess.noop()?;
+        changed = noticed(sess);
+    }
     Ok(changed)
+}
+
+/// Whether the server has mentioned new, removed or changed messages since last asked.
+fn noticed(sess: &mut Session) -> bool {
+    use imap::types::UnsolicitedResponse as U;
+    sess.take_all_unsolicited().filter(|r| matches!(r, U::Exists(_) | U::Recent(_) | U::Expunge(_) | U::Fetch { .. })).count() > 0
 }
 
 /// End-to-end check against a real server. Skipped unless you point it at one:

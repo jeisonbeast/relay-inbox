@@ -339,10 +339,10 @@ export async function handle(cmd: string, a: Args): Promise<unknown> {
     case "delete_messages":
       store = store.filter((m) => !a.uids.includes(m.uid));
       return false;
-    case "empty_folder": {
+    case "empty_folder_step": {
       const n = inFolder(a.folder, a.account).length;
       store = store.filter((m) => m.folder !== a.folder);
-      return n;
+      return { deleted: n, left: 0 };
     }
     case "inspect_link": {
       // Demo mail is stored already cleaned, so make up what the sender would have written.

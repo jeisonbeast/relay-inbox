@@ -3,6 +3,18 @@
 Every release is listed here. The app shows the matching section after it updates, and the
 same text goes on the GitHub release page.
 
+## 0.7.1 — 2027-01-02
+
+### Fixed
+- **Empty Trash and Empty Spam.** The folder was emptied in one long request with nothing on screen while it ran; on a server that deletes slowly (Proton Mail Bridge with a full Trash, above all) that could run into the time limit and end with nothing visibly done. The list now clears at once and the server is emptied a batch at a time with a running count ("300 of 1,240 deleted"), on its own connection so reading mail carries on. If the server refuses, the app says so and says why.
+
+### Faster
+- **New mail shows up the moment the server reports it.** The app used to wait 1.2 seconds after the first sign of new mail and then sync the whole folder before showing anything. It now looks at the newest mail straight away, puts it in the list, announces it, and fetches its words so it opens without waiting; the full sync follows behind.
+- **No more missed arrivals.** A change the server mentioned in the gap between two waits was thrown away unseen, and that message then sat unnoticed until the next timed check. Nothing is thrown away now, and every quiet wait ends by asking the server outright.
+
+### Good to know
+- With Proton Mail, a new message reaches the app when Proton Mail Bridge has downloaded it; the app cannot see it before Bridge does.
+
 ## 0.7.0 — 2027-01-01
 
 Everything in a folder is listed, and pictures through the VPN are kept and shown faster.

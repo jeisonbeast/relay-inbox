@@ -72,7 +72,8 @@ export const api = {
   markAllRead: (account: string, folder: string) => call<void>("mark_all_read", { account, folder }),
   undoMove: (account: string, from: string, to: string, messageIds: string[]) => call<number>("undo_move", { account, from, to, messageIds }),
   removeLabel: (account: string, label: string, messageId: string) => call<void>("remove_label", { account, label, messageId }),
-  emptyFolder: (account: string, folder: string) => call<number>("empty_folder", { account, folder }),
+  /** Delete the next batch of a folder's messages for good; resolves with how many went and how many are left. */
+  emptyFolderStep: (account: string, folder: string, batch: number) => call<{ deleted: number; left: number }>("empty_folder_step", { account, folder, batch }),
   sendLater: (account: string, outgoing: Outgoing, at: number, repliedTo?: MessageRef, draft?: MessageRef) =>
     call<void>("send_later", { account, outgoing, repliedTo, draft, at }),
   scheduled: () => call<ScheduledMessage[]>("scheduled_list"),

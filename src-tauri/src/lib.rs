@@ -145,7 +145,7 @@ pub fn run() {
             commands::copy_messages,
             commands::remove_label,
             commands::delete_messages,
-            commands::empty_folder,
+            commands::empty_folder_step,
             commands::outbox_count,
             commands::outbox_flush,
             commands::send_message,
